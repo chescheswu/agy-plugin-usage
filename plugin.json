@@ -1,0 +1,18 @@
+{
+  "name": "token-usage",
+  "displayName": "Usage",
+  "version": "1.0.0",
+  "description": "Local token consumption dashboard for Antigravity with editable 4-ring Estimated Usage Limit (5h & Weekly), USD API equivalent value, trend charts, model breakdown, By Project summary, and per-conversation drill-down.",
+  "author": {
+    "name": "chescheswu",
+    "url": "https://github.com/chescheswu"
+  },
+  "homepage": "https://github.com/chescheswu/agy-plugin-usage",
+  "repository": "https://github.com/chescheswu/agy-plugin-usage",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Usage panel",
+    "Summarize my token consumption over the last 7 days",
+    "Which conversations used the most thinking tokens?"
+  ]
+}

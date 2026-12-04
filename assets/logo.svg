@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <style>
+    .s { fill: #1F2937; }
+    .l { stroke: #1F2937; }
+    @media (prefers-color-scheme: dark) {
+      .s { fill: #FFFFFF; }
+      .l { stroke: #FFFFFF; }
+    }
+  </style>
+  <rect class="s" x="20" y="70" width="18" height="38" rx="5" opacity="0.55" />
+  <rect class="s" x="47" y="46" width="18" height="62" rx="5" opacity="0.78" />
+  <rect class="s" x="74" y="24" width="18" height="84" rx="5" />
+  <rect class="s" x="101" y="54" width="12" height="54" rx="5" opacity="0.68" />
+  <path class="l" d="M16 112H116" stroke-width="4" stroke-linecap="round" opacity="0.65" />
+</svg>

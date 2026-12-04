@@ -1,0 +1,27 @@
+{
+  "name": "agy-plugin-usage",
+  "version": "1.0.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "description": "Local token consumption & estimated usage limit dashboard plugin for Google Antigravity",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chescheswu/agy-plugin-usage.git"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:ui": "node ui/build.mjs",
+    "verify": "node server/verify.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
