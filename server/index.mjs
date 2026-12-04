@@ -148,6 +148,44 @@ const TOOLS = [
       ui: { visibility: ['app'] },
     },
   },
+  {
+    name: 'record_quota_sample',
+    title: 'Record Native Quota Sample',
+    description: 'App-only tool to record a native remaining % checkpoint for multi-point regression.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ringKey: {
+          type: 'string',
+          enum: ['gemini_5h', 'gemini_weekly', 'claude_gpt_5h', 'claude_gpt_weekly'],
+        },
+        nativeRemainingPct: { type: 'number', minimum: 0, maximum: 100 },
+      },
+      required: ['ringKey', 'nativeRemainingPct'],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'clear_quota_samples',
+    title: 'Clear Native Quota Samples',
+    description: 'App-only tool to clear recorded native % checkpoints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ringKey: {
+          type: 'string',
+          enum: ['all', 'gemini_5h', 'gemini_weekly', 'claude_gpt_5h', 'claude_gpt_weekly'],
+        },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
 ];
 
 const server = new Server(
@@ -259,6 +297,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const overview = store.getOverview({ range: '7d' }, quotaEstimator);
       return {
         content: [{ type: 'text', text: 'Reset estimated usage limits to smart defaults.' }],
+        structuredContent: { quotaRings: overview.quotaRings },
+      };
+    }
+
+    if (name === 'record_quota_sample') {
+      const allCalls = store.refresh();
+      quotaEstimator.recordSample(
+        { ringKey: args.ringKey, nativeRemainingPct: args.nativeRemainingPct },
+        allCalls
+      );
+      const overview = store.getOverview({ range: '7d' }, quotaEstimator);
+      return {
+        content: [{ type: 'text', text: `Recorded checkpoint for ${args.ringKey}.` }],
+        structuredContent: { quotaRings: overview.quotaRings },
+      };
+    }
+
+    if (name === 'clear_quota_samples') {
+      quotaEstimator.clearSamples({ ringKey: args.ringKey || 'all' });
+      const overview = store.getOverview({ range: '7d' }, quotaEstimator);
+      return {
+        content: [{ type: 'text', text: 'Cleared recorded quota checkpoints.' }],
         structuredContent: { quotaRings: overview.quotaRings },
       };
     }

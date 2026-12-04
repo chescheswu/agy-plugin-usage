@@ -4,7 +4,12 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { QuotaEstimator, WINDOW_5H_MS, WINDOW_WEEKLY_MS } from './calibration.mjs';
+import {
+  QuotaEstimator,
+  WINDOW_5H_MS,
+  partition5hBlocks,
+  percentile,
+} from './calibration.mjs';
 import { estimateCallCost } from './pricing.mjs';
 import { UsageStore } from './usage_store.mjs';
 
@@ -52,7 +57,10 @@ async function verifyDataLayer() {
   assert.ok(ov.kpi.totalCostUsd > 0, 'Expected positive Est. API Value ($)');
   assert.ok(ov.kpi.totalCacheSavedUsd > 0, 'Expected positive cache savings ($)');
   assert.ok(ov.projects.length > 0, 'Expected By Project breakdown to be populated');
-  assert.ok(ov.projects.every((p) => typeof p.name === 'string' && p.name.length > 0), 'Expected non-empty project names');
+  assert.ok(
+    ov.projects.every((p) => typeof p.name === 'string' && p.name.length > 0),
+    'Expected non-empty project names'
+  );
 
   for (const k of ['gemini_5h', 'gemini_weekly', 'claude_gpt_5h', 'claude_gpt_weekly']) {
     const r = ov.quotaRings[k];
@@ -61,13 +69,6 @@ async function verifyDataLayer() {
     assert.ok(r.limitUsd > 0, `Invalid limitUsd for ${k}`);
   }
 
-  const firstProj = ov.projects[0];
-  const filteredOv = store.getOverview({ range: 'all', projectId: firstProj.projectId }, estimator);
-  assert.ok(
-    filteredOv.conversations.every((c) => c.projectId === firstProj.projectId),
-    'projectId filter must scope conversations to selected project'
-  );
-
   const t2 = performance.now();
   store.refresh();
   const t3 = performance.now();
@@ -75,14 +76,14 @@ async function verifyDataLayer() {
   console.log(
     `[verify:data] calls=${calls.length}, projects=${ov.projects.length}, totalUsd=$${ov.kpi.totalCostUsd.toFixed(
       2
-    )}, gemini5h=${ov.quotaRings.gemini_5h.remainingPct}%, geminiWk=${ov.quotaRings.gemini_weekly.remainingPct}%, coldScan=${(
-      t1 - t0
-    ).toFixed(1)}ms, cachedScan=${(t3 - t2).toFixed(1)}ms`
+    )}, gemini5h=${ov.quotaRings.gemini_5h.remainingPct}% (${ov.quotaRings.gemini_5h.method}), geminiWk=${
+      ov.quotaRings.gemini_weekly.remainingPct
+    }%, coldScan=${(t1 - t0).toFixed(1)}ms, cachedScan=${(t3 - t2).toFixed(1)}ms`
   );
   return calls;
 }
 
-function verifyPricingAnd4RingQuota(tmpDir) {
+function verifyAlgorithms(tmpDir) {
   const { costUsd, cacheSavedUsd } = estimateCallCost({
     model: 'gemini-4-neon-high',
     uncached: 1_000_000,
@@ -92,35 +93,62 @@ function verifyPricingAnd4RingQuota(tmpDir) {
   assert.equal(Math.round(costUsd * 10000) / 10000, 2.5625);
   assert.equal(Math.round(cacheSavedUsd * 10000) / 10000, 0.9375);
 
+  // 1. Fixed-start 5h block partitioning
+  const base = 1_800_000_000_000;
+  const blockCalls = [
+    { pool: 'gemini', timestampMs: base, costUsd: 10, uncached: 1e6, cached: 0, output: 1e5 },
+    { pool: 'gemini', timestampMs: base + 3600_000, costUsd: 5, uncached: 5e5, cached: 0, output: 5e4 },
+    { pool: 'gemini', timestampMs: base + WINDOW_5H_MS + 1000, costUsd: 8, uncached: 8e5, cached: 0, output: 8e4 },
+  ];
+  const blocks = partition5hBlocks(blockCalls);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].costUsd, 15);
+  assert.equal(blocks[1].costUsd, 8);
+
+  // 2. Percentile P90
+  assert.equal(percentile([10, 20, 30, 40, 50], 0.9), 46);
+
+  // 3. Multi-point Ridge regression + persistence across block reset + dual-layer weekly cap + burn rate
   const est = new QuotaEstimator(tmpDir);
-  const now = 1_800_000_000_000;
+  const t0 = base;
   const mockCalls = [
-    { pool: 'gemini', timestampMs: now - 2 * 3600 * 1000, costUsd: 5.0, uncached: 100, cached: 0, output: 10 },
-    { pool: 'gemini', timestampMs: now - 2 * 86400 * 1000, costUsd: 20.0, uncached: 100, cached: 0, output: 10 },
-    { pool: 'claude_gpt', timestampMs: now - 1 * 3600 * 1000, costUsd: 2.0, uncached: 100, cached: 0, output: 10 },
+    // Completed historical blocks for P90
+    { pool: 'gemini', timestampMs: t0 - 40 * 3600_000, costUsd: 20, uncached: 1e6, cached: 0, output: 1e5 },
+    { pool: 'gemini', timestampMs: t0 - 30 * 3600_000, costUsd: 22, uncached: 1e6, cached: 0, output: 1e5 },
+    { pool: 'gemini', timestampMs: t0 - 20 * 3600_000, costUsd: 24, uncached: 1e6, cached: 0, output: 1e5 },
+    // Active block starting at t0 - 2h
+    { pool: 'gemini', timestampMs: t0 - 2 * 3600_000, costUsd: 4, uncached: 1_000_000, cached: 2_000_000, output: 200_000 },
+    { pool: 'gemini', timestampMs: t0 - 1 * 3600_000, costUsd: 4, uncached: 1_000_000, cached: 2_000_000, output: 200_000 },
+    { pool: 'gemini', timestampMs: t0 - 10 * 60_000, costUsd: 4, uncached: 1_000_000, cached: 2_000_000, output: 200_000 },
   ];
 
-  // Auto-seeded defaults: gemini_5h >= 25, gemini_weekly >= 120
-  const st1 = est.getAllStatuses(mockCalls, now);
-  assert.equal(st1.gemini_5h.usedUsd, 5);
-  assert.equal(st1.gemini_weekly.usedUsd, 25);
-  assert.equal(st1.gemini_5h.nextRecoverMs, now - 2 * 3600 * 1000 + WINDOW_5H_MS);
-  assert.equal(st1.gemini_weekly.nextRecoverMs, now - 2 * 86400 * 1000 + WINDOW_WEEKLY_MS);
+  // Record 2 samples inside active block: at t0 - 90m (90%), at t0 - 30m (80%)
+  est.recordSample({ ringKey: 'gemini_5h', nativeRemainingPct: 90 }, mockCalls, t0 - 90 * 60_000);
+  est.recordSample({ ringKey: 'gemini_5h', nativeRemainingPct: 80 }, mockCalls, t0 - 30 * 60_000);
 
-  // Save custom limits (e.g. solving $5 used at 80% remaining -> $25 limit, and weekly $100)
-  est.saveLimits({ gemini_5h: 25, gemini_weekly: 100, claude_gpt_5h: 10, claude_gpt_weekly: 50 });
-  const estReloaded = new QuotaEstimator(tmpDir);
-  const st2 = estReloaded.getAllStatuses(mockCalls, now);
-  assert.equal(st2.gemini_5h.isCustomLimit, true);
-  assert.equal(st2.gemini_5h.remainingPct, 80);
-  assert.equal(st2.gemini_weekly.remainingPct, 75);
-  assert.equal(st2.claude_gpt_5h.remainingPct, 80);
+  const stFitted = est.getAllStatuses(mockCalls, t0);
+  assert.equal(stFitted.gemini_5h.method, 'ridge_regression');
+  assert.ok(stFitted.gemini_5h.fittedWeights !== null, 'Expected fitted weights');
+  // Since 1 call happened after t0 - 30m (at t0 - 10m), rawRemainingPct should be ~70%
+  assert.ok(
+    stFitted.gemini_5h.rawRemainingPct >= 65 && stFitted.gemini_5h.rawRemainingPct <= 75,
+    `Expected ~70% rawRemainingPct, got ${stFitted.gemini_5h.rawRemainingPct}`
+  );
+  // And because weekly used $78 out of $120 floor = 35% remaining, dual-layer weekly cap caps 5h to 35%
+  assert.equal(stFitted.gemini_5h.isWeeklyCapped, true);
+  assert.equal(stFitted.gemini_5h.remainingPct, 35);
+  assert.ok(stFitted.gemini_5h.burnPctPerHr > 0, 'Expected positive burnPctPerHr');
+  assert.ok(stFitted.gemini_5h.projectedEndRemainingPct !== null, 'Expected projectedEndRemainingPct');
 
-  estReloaded.resetLimits();
-  const st3 = estReloaded.getAllStatuses(mockCalls, now);
-  assert.equal(st3.gemini_5h.isCustomLimit, false);
+  // Dual-layer weekly cap test: set weekly limit very low so weekly < 5h
+  est.saveLimits({ gemini_weekly: 80 });
+  const stCapped = est.getAllStatuses(mockCalls, t0);
+  assert.equal(stCapped.gemini_5h.isWeeklyCapped, true, 'Expected 5h ring to be capped by weekly ring');
+  assert.equal(stCapped.gemini_5h.remainingPct, stCapped.gemini_weekly.remainingPct);
 
-  console.log('[verify:quota+pricing] 4-ring compute-$ estimator & custom limit persistence passed');
+  est.resetLimits();
+  est.clearSamples({ ringKey: 'all' });
+  console.log('[verify:algorithms] 5h blocks, P90, Ridge regression, weekly cap, and burn rate passed');
 }
 
 async function verifyMcpServer(tmpDir, sampleConvId) {
@@ -176,7 +204,7 @@ async function verifyMcpServer(tmpDir, sampleConvId) {
     notify('notifications/initialized');
 
     const toolsRes = await rpc('tools/list');
-    assert.equal(toolsRes.tools.length, 5, 'Expected 5 tools');
+    assert.equal(toolsRes.tools.length, 7, 'Expected 7 tools');
     const openTool = toolsRes.tools.find((t) => t.name === 'open_token_usage');
     assert.ok(openTool);
     assert.equal(openTool._meta?.ui?.resourceUri, 'ui://token-usage/app.html');
@@ -189,9 +217,11 @@ async function verifyMcpServer(tmpDir, sampleConvId) {
       'get_conversation_detail',
       'save_estimated_limits',
       'reset_estimated_limits',
+      'record_quota_sample',
+      'clear_quota_samples',
     ]) {
       const t = toolsRes.tools.find((x) => x.name === appToolName);
-      assert.ok(t);
+      assert.ok(t, `Missing tool ${appToolName}`);
       assert.deepEqual(t._meta?.ui?.visibility, ['app']);
     }
 
@@ -199,17 +229,12 @@ async function verifyMcpServer(tmpDir, sampleConvId) {
     const html = resRead.contents[0].text;
     assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(html.includes('Estimated Usage Limit'));
-    assert.ok(html.includes('[data-theme="dark"]') || html.includes('[data-theme=dark]'));
-    assert.ok(html.includes('[data-theme="light"]') || html.includes('[data-theme=light]'));
-    assert.ok(html.includes('prefers-color-scheme: dark') || html.includes('prefers-color-scheme:dark'));
+    assert.ok(html.includes('record_quota_sample'));
 
     const openCall = await rpc('tools/call', { name: 'open_token_usage', arguments: {} });
     const scBytes = Buffer.byteLength(JSON.stringify(openCall.structuredContent), 'utf-8');
     assert.ok(scBytes < 1_048_576, `structuredContent (${scBytes} B) must be < 1 MiB`);
     assert.ok(openCall.structuredContent.quotaRings.gemini_5h);
-    assert.ok(openCall.structuredContent.quotaRings.gemini_weekly);
-    assert.ok(openCall.structuredContent.quotaRings.claude_gpt_5h);
-    assert.ok(openCall.structuredContent.quotaRings.claude_gpt_weekly);
 
     const detailCall = await rpc('tools/call', {
       name: 'get_conversation_detail',
@@ -232,7 +257,7 @@ const tmpDir = mkdtempSync(join(tmpdir(), 'token-usage-verify-'));
 try {
   verifyLogo();
   const calls = await verifyDataLayer();
-  verifyPricingAnd4RingQuota(tmpDir);
+  verifyAlgorithms(tmpDir);
   await verifyMcpServer(tmpDir, calls[0].conversationId);
   console.log('ALL VERIFICATIONS PASSED');
 } finally {

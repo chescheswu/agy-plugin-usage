@@ -293,9 +293,16 @@ body {
 
 .ring-top {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.ring-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .ring-name {
@@ -303,24 +310,79 @@ body {
   font-weight: 600;
   color: var(--txt-1);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ring-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 5px;
 }
 
 .ring-pct {
   font-size: 12.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .ring-sub {
   font-size: 11px;
   color: var(--txt-2);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ring-recover {
   font-size: 10.5px;
   color: var(--txt-3);
   font-variant-numeric: tabular-nums;
+}
+
+.ring-burn {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 1px;
+}
+
+.ring-burn.normal {
+  color: var(--txt-3);
+}
+
+.ring-burn.moderate {
+  color: var(--amber);
+}
+
+.ring-burn.high {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.badge-amber {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.checkpoint-box {
+  background: var(--bg-2);
+  border: 1px solid var(--brd-1);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.checkpoint-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
 }
 
 /* KPI Strip (5 cards) */

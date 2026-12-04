@@ -1,7 +1,7 @@
 {
   "name": "token-usage",
   "displayName": "Usage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local token consumption dashboard for Antigravity with editable 4-ring Estimated Usage Limit (5h & Weekly), USD API equivalent value, trend charts, model breakdown, By Project summary, and per-conversation drill-down.",
   "author": {
     "name": "chescheswu",

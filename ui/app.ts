@@ -14,14 +14,28 @@ interface QuotaRing {
   label: string;
   poolLabel: string;
   remainingPct: number;
+  rawRemainingPct: number;
+  isWeeklyCapped: boolean;
+  method: string;
   usedUsd: number;
   limitUsd: number;
   isCustomLimit: boolean;
   autoSeedLimitUsd: number;
+  p90BaselineUsd: number;
   callsInWindow: number;
   usedTokens: number;
+  blockStartMs: number | null;
+  blockResetMs: number | null;
   nextRecoverMs: number | null;
   observedHit5hUsd: number | null;
+  sampleCount: number;
+  fittedPairsCount: number;
+  fittedWeights: [number, number, number] | null;
+  burnUsdPerHr: number;
+  burnPctPerHr: number;
+  burnLevel: 'idle' | 'normal' | 'moderate' | 'high';
+  projectedEndRemainingPct: number | null;
+  etaExhaustMs: number | null;
 }
 
 interface OverviewData {
@@ -232,20 +246,71 @@ function ringColor(pct: number): string {
   return 'var(--red)';
 }
 
+function fmtDurationLeft(targetMs: number): string {
+  const diff = Math.max(0, targetMs - Date.now());
+  const totalMin = Math.floor(diff / 60000);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${h}h ${m}m left`;
+}
+
+function methodBadgeText(ring: QuotaRing): { text: string; cls: string } {
+  if (ring.isWeeklyCapped) return { text: 'Weekly Cap', cls: 'badge badge-amber' };
+  switch (ring.method) {
+    case 'ridge_regression':
+      return { text: `Fitted · ${ring.sampleCount} pts`, cls: 'badge badge-green' };
+    case 'anchored_single':
+      return { text: 'Anchored · 1 pt', cls: 'badge badge-green' };
+    case 'observed_429':
+      return { text: '429 Cap', cls: 'badge badge-amber' };
+    case 'custom_limit':
+      return { text: 'Custom', cls: 'badge' };
+    case 'p90_blocks':
+      return { text: 'P90', cls: 'badge' };
+    case 'peak_fallback':
+      return { text: 'Peak', cls: 'badge' };
+    default:
+      return { text: 'Default', cls: 'badge' };
+  }
+}
+
 function renderRingCard(ring: QuotaRing): string {
   const r = 13.5;
   const circ = 2 * Math.PI * r;
   const pct = Math.max(0, Math.min(100, ring.remainingPct));
   const offset = circ * (1 - pct / 100);
   const color = ringColor(pct);
-  const recoverStr = ring.nextRecoverMs
-    ? ring.window === '5h'
-      ? `Next roll-off ${fmtClock(ring.nextRecoverMs)}`
-      : `Oldest expires ${fmtTime(ring.nextRecoverMs)}`
-    : 'Full window available';
+  const mBadge = methodBadgeText(ring);
+
+  let recoverStr = 'Idle · 100% ready';
+  if (ring.window === '5h') {
+    recoverStr = ring.blockResetMs
+      ? `Resets ${fmtClock(ring.blockResetMs)} (${fmtDurationLeft(ring.blockResetMs)})`
+      : 'No active 5h block';
+  } else if (ring.nextRecoverMs) {
+    recoverStr = `Oldest expires ${fmtTime(ring.nextRecoverMs)}`;
+  }
+
+  let burnHtml = '';
+  if (ring.burnPctPerHr > 0) {
+    const projPart =
+      ring.etaExhaustMs !== null
+        ? ` · ETA ${fmtClock(ring.etaExhaustMs)}`
+        : ring.projectedEndRemainingPct !== null
+          ? ` · Proj ${Math.round(ring.projectedEndRemainingPct)}%`
+          : '';
+    burnHtml = `<span class="ring-burn ${ring.burnLevel}">Burn ${Math.round(ring.burnPctPerHr)}%/h (${fmtUsd(
+      ring.burnUsdPerHr
+    )}/h)${esc(projPart)}</span>`;
+  }
+
+  const subLine =
+    ring.method === 'ridge_regression'
+      ? `${fmtCompact(ring.usedTokens)} tok · ${ring.callsInWindow} calls`
+      : `${fmtUsd(ring.usedUsd)} / ${fmtUsd(ring.limitUsd)} (${ring.callsInWindow} calls)`;
 
   return `
-    <button type="button" class="ring-card" data-open-limits="1" title="点击编辑 ${esc(ring.label)} 预算上限">
+    <button type="button" class="ring-card" data-open-limits="1" title="点击编辑 ${esc(ring.label)} 上限或录入原生 % 校准点">
       <svg class="ring-svg" viewBox="0 0 36 36" aria-hidden="true">
         <circle class="ring-track" cx="18" cy="18" r="${r}" />
         <circle class="ring-fill" cx="18" cy="18" r="${r}"
@@ -253,13 +318,17 @@ function renderRingCard(ring: QuotaRing): string {
           stroke-dasharray="${circ.toFixed(2)}"
           stroke-dashoffset="${offset.toFixed(2)}" />
       </svg>
-      <div class="ring-info">
+      <div class="ring-info" style="flex:1">
         <div class="ring-top">
-          <span class="ring-name">${esc(ring.label)}</span>
-          <span class="ring-pct" style="color:${color}">${pct.toFixed(1)}%</span>
+          <div class="ring-title-group">
+            <span class="ring-name">${esc(ring.label)}</span>
+            <span class="${mBadge.cls} ring-badge">${esc(mBadge.text)}</span>
+          </div>
+          <span class="ring-pct" style="color:${color}">${Math.round(pct)}%</span>
         </div>
-        <span class="ring-sub">${fmtUsd(ring.usedUsd)} / ${fmtUsd(ring.limitUsd)} (${ring.callsInWindow} calls)</span>
+        <span class="ring-sub">${esc(subLine)}</span>
         <span class="ring-recover">${esc(recoverStr)}</span>
+        ${burnHtml}
       </div>
     </button>
   `;
@@ -267,16 +336,16 @@ function renderRingCard(ring: QuotaRing): string {
 
 function renderLimitsSection(overview: OverviewData): string {
   const cards = RING_ORDER.map((k) => renderRingCard(overview.quotaRings[k])).join('');
-  const hasCustom = RING_ORDER.some((k) => overview.quotaRings[k].isCustomLimit);
+  const hasFitted = RING_ORDER.some((k) => overview.quotaRings[k].method === 'ridge_regression');
   return `
     <section class="limits-section">
       <div class="limits-head">
         <div class="limits-title-wrap">
           <h2 class="limits-title">Estimated Usage Limit</h2>
-          <span class="badge">Compute-$ rolling 5h &amp; 7d</span>
-          <span class="badge">${hasCustom ? 'Custom limits' : 'Auto-seeded from peak'}</span>
+          <span class="badge">5h Fixed Block + Weekly Cap</span>
+          <span class="badge">${hasFitted ? 'Ridge Fitted + P90' : 'P90 Baseline'}</span>
         </div>
-        <button type="button" class="btn" id="btn-edit-limits">✎ Edit Limits</button>
+        <button type="button" class="btn" id="btn-edit-limits">✎ Limits &amp; Calibrate</button>
       </div>
       <div class="rings-grid">${cards}</div>
     </section>
@@ -615,25 +684,30 @@ function renderApp() {
 
   const limitEditRows = RING_ORDER.map((key) => {
     const ring = ov.quotaRings[key];
+    const wInfo = ring.fittedWeights
+      ? ` · 已拟合权重 [${ring.fittedWeights.join(', ')}]%/1M`
+      : '';
     return `
       <div class="limit-edit-row">
         <div>
           <div style="font-weight:600;font-size:12.5px;">${esc(ring.label)}</div>
-          <div class="field-hint">窗口已用 ${fmtUsd(ring.usedUsd)} · 建议 $${ring.autoSeedLimitUsd}</div>
-          ${ring.observedHit5hUsd ? `<div class="field-hint">历史 429 峰值 ~$${ring.observedHit5hUsd}</div>` : ''}
+          <div class="field-hint">当前已用 ${fmtUsd(ring.usedUsd)} · P90建议 $${ring.autoSeedLimitUsd}${esc(wInfo)}</div>
+          ${ring.observedHit5hUsd ? `<div class="field-hint">历史 429 峰值 $${ring.observedHit5hUsd}</div>` : ''}
         </div>
         <div class="field">
           <label for="lim-${key}">Limit ($)</label>
           <input class="input num" id="lim-${key}" type="number" min="1" step="0.5" value="${ring.limitUsd}" required />
         </div>
         <div class="field">
-          <label for="fit-${key}">或输入原生剩余 % 自动反推</label>
+          <label for="fit-${key}">快速单点反推 (%)</label>
           <input class="input num" id="fit-${key}" data-fit-key="${key}" type="number" min="0" max="99.9" step="0.1"
-            placeholder="${ring.usedUsd > 0 ? '如 82' : '当前无消耗'}" ${ring.usedUsd <= 0 ? 'disabled' : ''} />
+            placeholder="${ring.usedUsd > 0 ? '如 82' : '无消耗'}" ${ring.usedUsd <= 0 ? 'disabled' : ''} />
         </div>
       </div>
     `;
   }).join('');
+
+  const totalSamples = RING_ORDER.reduce((a, k) => a + ov.quotaRings[k].sampleCount, 0);
 
   root.innerHTML = `
     <div class="app-shell">
@@ -794,15 +868,33 @@ function renderApp() {
     <dialog class="limits-dialog" id="limits-dialog">
       <form method="dialog" id="limits-form">
         <div class="dialog-head">
-          <h3>Edit Estimated Usage Limits</h3>
+          <h3>Estimated Usage Limits &amp; Calibration</h3>
           <button type="button" class="btn" id="limits-close">✕</button>
         </div>
         <div class="dialog-body">
-          <div class="field-hint">可直接修改各窗口的算力上限 ($)，或在右侧输入原生面板当前的剩余 %，系统将按窗口已用算力自动反推上限。</div>
+          <div class="checkpoint-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong style="font-size:12px;">多点样本拟合 (Ridge Regression · 已存 ${totalSamples} 点)</strong>
+              ${
+                totalSamples > 0
+                  ? `<button type="button" class="btn" id="btn-clear-samples" style="padding:3px 8px;font-size:11px;">清除样本</button>`
+                  : ''
+              }
+            </div>
+            <div class="field-hint">在不同时间点录入 2–3 次原生面板剩余 %，系统将自动回归拟合 Uncached / Cached / Output 真实权重并跨重置周期生效。</div>
+            <div class="checkpoint-row">
+              <select class="select" id="cp-ring">
+                ${RING_ORDER.map((k) => `<option value="${k}">${esc(ov.quotaRings[k].label)}</option>`).join('')}
+              </select>
+              <input class="input num" id="cp-pct" type="number" min="0" max="100" step="0.1" placeholder="原生剩余 % (如 76)" style="width:155px;" />
+              <button type="button" class="btn btn-primary" id="btn-record-sample">记录样本点</button>
+            </div>
+          </div>
+          <div class="field-hint">或直接修改各窗口的算力上限 ($)：</div>
           ${limitEditRows}
         </div>
         <div class="dialog-foot">
-          <button type="button" class="btn" id="limits-reset">恢复自动默认</button>
+          <button type="button" class="btn" id="limits-reset">恢复 P90 自动默认</button>
           <div style="display:flex;gap:8px;">
             <button type="button" class="btn" id="limits-cancel">取消</button>
             <button type="submit" class="btn btn-primary">保存上限</button>
@@ -867,6 +959,27 @@ function bindEvents() {
 
   document.getElementById('limits-reset')?.addEventListener('click', async () => {
     await app.callServerTool({ name: 'reset_estimated_limits', arguments: {} });
+    dlg?.close();
+    await fetchOverview();
+  });
+
+  document.getElementById('btn-record-sample')?.addEventListener('click', async () => {
+    const ringKey = (document.getElementById('cp-ring') as HTMLSelectElement)?.value;
+    const pctVal = Number((document.getElementById('cp-pct') as HTMLInputElement)?.value);
+    if (!ringKey || !Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) return;
+    await app.callServerTool({
+      name: 'record_quota_sample',
+      arguments: { ringKey, nativeRemainingPct: pctVal },
+    });
+    dlg?.close();
+    await fetchOverview();
+  });
+
+  document.getElementById('btn-clear-samples')?.addEventListener('click', async () => {
+    await app.callServerTool({
+      name: 'clear_quota_samples',
+      arguments: { ringKey: 'all' },
+    });
     dlg?.close();
     await fetchOverview();
   });
