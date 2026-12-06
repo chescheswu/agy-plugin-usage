@@ -58,13 +58,18 @@ const TOOLS = [
           enum: ['5h', 'today', '7d', '30d', 'all'],
           description: 'Optional initial time range (default: 7d).',
         },
+        source: {
+          type: 'string',
+          enum: ['all', 'antigravity', 'codebuddy'],
+          description: 'Optional source filter (default: all).',
+        },
         workspace: {
           type: 'string',
           description: 'Optional workspace filter label.',
         },
         pool: {
           type: 'string',
-          enum: ['all', 'gemini', 'claude_gpt'],
+          enum: ['all', 'gemini', 'claude_gpt', 'codebuddy'],
           description: 'Optional model pool filter.',
         },
         projectId: {
@@ -89,8 +94,9 @@ const TOOLS = [
       type: 'object',
       properties: {
         range: { type: 'string', enum: ['5h', 'today', '7d', '30d', 'all'] },
+        source: { type: 'string', enum: ['all', 'antigravity', 'codebuddy'] },
         workspace: { type: 'string' },
-        pool: { type: 'string', enum: ['all', 'gemini', 'claude_gpt'] },
+        pool: { type: 'string', enum: ['all', 'gemini', 'claude_gpt', 'codebuddy'] },
         projectId: { type: 'string' },
         search: { type: 'string' },
         sortBy: { type: 'string', enum: ['tokens', 'recent', 'output', 'calls'] },
@@ -186,6 +192,24 @@ const TOOLS = [
       ui: { visibility: ['app'] },
     },
   },
+  {
+    name: 'save_buddy_credits',
+    title: 'Save CodeBuddy Credits',
+    description: 'App-only tool to anchor CodeBuddy shared credit balance, monthly cap, and refresh day.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        remainingCredits: { type: ['number', 'null'], minimum: 0 },
+        monthlyCap: { type: ['number', 'null'], minimum: 1 },
+        refreshDay: { type: ['number', 'null'], minimum: 1, maximum: 28 },
+        autoResetOnRefresh: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
 ];
 
 const server = new Server(
@@ -248,6 +272,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const overview = store.getOverview(
         {
           range: args.range || '7d',
+          source: args.source || 'all',
           workspace: args.workspace || '',
           pool: args.pool || 'all',
           projectId: args.projectId || '',
@@ -320,6 +345,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: 'text', text: 'Cleared recorded quota checkpoints.' }],
         structuredContent: { quotaRings: overview.quotaRings },
+      };
+    }
+
+    if (name === 'save_buddy_credits') {
+      store.refresh();
+      quotaEstimator.saveBuddyCredits({
+        remainingCredits: args.remainingCredits ?? null,
+        monthlyCap: args.monthlyCap ?? null,
+        refreshDay: args.refreshDay ?? null,
+        autoResetOnRefresh: args.autoResetOnRefresh ?? true,
+      });
+      const overview = store.getOverview({ range: '7d' }, quotaEstimator);
+      return {
+        content: [{ type: 'text', text: 'Saved CodeBuddy credit settings.' }],
+        structuredContent: { buddyCredits: overview.buddyCredits },
       };
     }
 

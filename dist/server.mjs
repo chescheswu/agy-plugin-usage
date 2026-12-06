@@ -7252,9 +7252,9 @@ var require_dist = __commonJS({
 });
 
 // server/index.mjs
-import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { dirname as dirname2, join as join3, resolve } from "node:path";
+import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { dirname as dirname2, join as join4, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // node_modules/zod/v4/core/util.js
@@ -17110,6 +17110,11 @@ function round2(v) {
 function round4(v) {
   return Math.round((Number(v) || 0) * 1e4) / 1e4;
 }
+function localStartOfTodayMs(nowMs) {
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
 function percentile(sortedAsc, p) {
   if (!sortedAsc || sortedAsc.length === 0) return 0;
   if (sortedAsc.length === 1) return sortedAsc[0];
@@ -17264,21 +17269,40 @@ function predictPctFromCalls(calls, weights) {
   }
   return u / 1e6 * weights[0] + ca / 1e6 * weights[1] + o / 1e6 * weights[2];
 }
+function normalizeBlockStartMs(raw) {
+  if (raw === null || raw === void 0 || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+function dedupSamples(list) {
+  const out = [];
+  for (const item of list) {
+    const prev = out[out.length - 1];
+    if (prev && prev.nativeRemainingPct === item.nativeRemainingPct && prev.blockStartMs === item.blockStartMs) {
+      out[out.length - 1] = item;
+    } else {
+      out.push(item);
+    }
+  }
+  return out.slice(-10);
+}
 var QuotaEstimator = class {
   #filePath;
   #customLimits;
   #samples;
+  #buddyCredits;
   constructor(dataDir2) {
     this.#filePath = dataDir2 ? join(dataDir2, "estimated_limits.json") : null;
     const loaded = this.#load();
     this.#customLimits = loaded.customLimits;
     this.#samples = loaded.samples;
+    this.#buddyCredits = loaded.buddyCredits;
   }
   get filePath() {
     return this.#filePath;
   }
   #load() {
-    const empty = { customLimits: {}, samples: {} };
+    const empty = { customLimits: {}, samples: {}, buddyCredits: null };
     if (!this.#filePath || !existsSync(this.#filePath)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(this.#filePath, "utf-8"));
@@ -17292,17 +17316,33 @@ var QuotaEstimator = class {
         }
         const rawList = parsed?.samples?.[def.key];
         if (Array.isArray(rawList)) {
-          samples[def.key] = rawList.filter(
+          const cleanList = rawList.filter(
             (s) => s && Number.isFinite(Number(s.timestampMs)) && Number.isFinite(Number(s.nativeRemainingPct))
           ).map((s) => ({
             id: String(s.id || `${s.timestampMs}`),
             timestampMs: Number(s.timestampMs),
             nativeRemainingPct: Math.max(0, Math.min(100, Number(s.nativeRemainingPct))),
-            blockStartMs: Number.isFinite(Number(s.blockStartMs)) ? Number(s.blockStartMs) : null
-          })).sort((a, b) => a.timestampMs - b.timestampMs).slice(-10);
+            blockStartMs: normalizeBlockStartMs(s.blockStartMs)
+          })).sort((a, b) => a.timestampMs - b.timestampMs);
+          samples[def.key] = dedupSamples(cleanList);
         }
       }
-      return { customLimits, samples };
+      let buddyCredits = null;
+      const rawBc = parsed?.buddyCredits;
+      if (rawBc && typeof rawBc === "object") {
+        const bal = Number(rawBc.anchoredBalance);
+        const at = Number(rawBc.anchoredAtMs);
+        const mCap = Number(rawBc.monthlyCap ?? rawBc.budgetCredits);
+        const rDay = Number(rawBc.refreshDay);
+        buddyCredits = {
+          anchoredBalance: Number.isFinite(bal) && bal >= 0 ? round2(bal) : null,
+          anchoredAtMs: Number.isFinite(at) && at > 0 ? at : null,
+          monthlyCap: Number.isFinite(mCap) && mCap > 0 ? round2(mCap) : 4e3,
+          refreshDay: Number.isFinite(rDay) ? Math.max(1, Math.min(28, Math.round(rDay))) : 4,
+          autoResetOnRefresh: rawBc.autoResetOnRefresh !== false
+        };
+      }
+      return { customLimits, samples, buddyCredits };
     } catch {
       return empty;
     }
@@ -17313,7 +17353,15 @@ var QuotaEstimator = class {
     const tmp = `${this.#filePath}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(
       tmp,
-      JSON.stringify({ customLimits: this.#customLimits, samples: this.#samples }, null, 2),
+      JSON.stringify(
+        {
+          customLimits: this.#customLimits,
+          samples: this.#samples,
+          buddyCredits: this.#buddyCredits
+        },
+        null,
+        2
+      ),
       "utf-8"
     );
     renameSync(tmp, this.#filePath);
@@ -17358,14 +17406,15 @@ var QuotaEstimator = class {
       }
     }
     const list = Array.isArray(this.#samples[ringKey]) ? [...this.#samples[ringKey]] : [];
-    list.push({
+    const entry = {
       id: `${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
       timestampMs: nowMs,
       nativeRemainingPct: round1(pct),
       blockStartMs
-    });
+    };
+    list.push(entry);
     list.sort((a, b) => a.timestampMs - b.timestampMs);
-    this.#samples[ringKey] = list.slice(-10);
+    this.#samples[ringKey] = dedupSamples(list);
     this.#persist();
     return this.#samples[ringKey];
   }
@@ -17378,13 +17427,131 @@ var QuotaEstimator = class {
     this.#persist();
     return this.#samples;
   }
+  saveBuddyCredits({ remainingCredits, monthlyCap = null, refreshDay = null, autoResetOnRefresh = true }, nowMs = Date.now()) {
+    const prev = this.#buddyCredits || {
+      anchoredBalance: null,
+      anchoredAtMs: null,
+      monthlyCap: 4e3,
+      refreshDay: 4,
+      autoResetOnRefresh: true
+    };
+    const nextCap = monthlyCap !== null && monthlyCap !== void 0 && monthlyCap !== "" && Number(monthlyCap) > 0 ? round2(Number(monthlyCap)) : prev.monthlyCap || 4e3;
+    const nextDay = refreshDay !== null && refreshDay !== void 0 && refreshDay !== "" ? Math.max(1, Math.min(28, Math.round(Number(refreshDay)))) : prev.refreshDay || 4;
+    const nextAuto = typeof autoResetOnRefresh === "boolean" ? autoResetOnRefresh : prev.autoResetOnRefresh !== false;
+    let nextBal = prev.anchoredBalance;
+    let nextAt = prev.anchoredAtMs;
+    if (remainingCredits !== null && remainingCredits !== void 0 && remainingCredits !== "") {
+      const bal = Number(remainingCredits);
+      if (!Number.isFinite(bal) || bal < 0) {
+        throw new Error("remainingCredits must be >= 0");
+      }
+      nextBal = round2(bal);
+      nextAt = nowMs;
+    }
+    this.#buddyCredits = {
+      anchoredBalance: nextBal,
+      anchoredAtMs: nextAt,
+      monthlyCap: nextCap,
+      refreshDay: nextDay,
+      autoResetOnRefresh: nextAuto
+    };
+    this.#persist();
+    return this.#buddyCredits;
+  }
+  #computeRefreshCycle(refreshDay, nowMs) {
+    const d = new Date(nowMs);
+    const y = d.getFullYear();
+    const m = d.getMonth();
+    const thisMonthRefresh = new Date(y, m, refreshDay, 0, 0, 0, 0).getTime();
+    let lastRefreshMs;
+    let nextRefreshMs;
+    if (nowMs >= thisMonthRefresh) {
+      lastRefreshMs = thisMonthRefresh;
+      nextRefreshMs = new Date(y, m + 1, refreshDay, 0, 0, 0, 0).getTime();
+    } else {
+      lastRefreshMs = new Date(y, m - 1, refreshDay, 0, 0, 0, 0).getTime();
+      nextRefreshMs = thisMonthRefresh;
+    }
+    const daysUntilRefresh = Math.max(0, Math.ceil((nextRefreshMs - nowMs) / DAY_MS));
+    return { lastRefreshMs, nextRefreshMs, daysUntilRefresh };
+  }
+  computeBuddyStatus(buddyCalls, nowMs = Date.now()) {
+    const todayStart = localStartOfTodayMs(nowMs);
+    const d7Start = nowMs - WINDOW_WEEKLY_MS;
+    const d30Start = nowMs - 30 * DAY_MS;
+    const monthlyCap = this.#buddyCredits?.monthlyCap || 4e3;
+    const refreshDay = this.#buddyCredits?.refreshDay || 4;
+    const autoResetOnRefresh = this.#buddyCredits?.autoResetOnRefresh !== false;
+    const { lastRefreshMs, nextRefreshMs, daysUntilRefresh } = this.#computeRefreshCycle(refreshDay, nowMs);
+    const hasAnchor = this.#buddyCredits !== null && this.#buddyCredits.anchoredBalance !== null && this.#buddyCredits.anchoredAtMs !== null;
+    let effectiveAnchorBal = null;
+    let effectiveAnchorMs = null;
+    let resetApplied = false;
+    if (hasAnchor) {
+      if (autoResetOnRefresh && this.#buddyCredits.anchoredAtMs < lastRefreshMs) {
+        effectiveAnchorBal = monthlyCap;
+        effectiveAnchorMs = lastRefreshMs;
+        resetApplied = true;
+      } else {
+        effectiveAnchorBal = this.#buddyCredits.anchoredBalance;
+        effectiveAnchorMs = this.#buddyCredits.anchoredAtMs;
+      }
+    }
+    let spentToday = 0;
+    let spent7d = 0;
+    let spent30d = 0;
+    let spentAll = 0;
+    let spentSinceCycle = 0;
+    let spentSinceAnchor = 0;
+    for (const c of buddyCalls) {
+      const cr = Number(c.credits) || 0;
+      if (cr <= 0) continue;
+      spentAll += cr;
+      if (c.timestampMs >= d30Start) spent30d += cr;
+      if (c.timestampMs >= d7Start) spent7d += cr;
+      if (c.timestampMs >= todayStart) spentToday += cr;
+      if (c.timestampMs >= lastRefreshMs) spentSinceCycle += cr;
+      if (effectiveAnchorMs !== null && c.timestampMs > effectiveAnchorMs) {
+        spentSinceAnchor += cr;
+      }
+    }
+    const remainingCredits = effectiveAnchorBal !== null ? round2(Math.max(0, effectiveAnchorBal - spentSinceAnchor)) : round2(Math.max(0, monthlyCap - spentSinceCycle));
+    const ringFillPct = Math.round(Math.max(0, Math.min(100, remainingCredits / monthlyCap * 100)));
+    const avgDailyBurn7d = round2(spent7d / 7);
+    const estDaysLeft = avgDailyBurn7d > 0.01 ? Math.floor(remainingCredits / avgDailyBurn7d) : null;
+    return {
+      hasData: buddyCalls.length > 0,
+      anchored: hasAnchor,
+      resetApplied,
+      anchoredBalance: effectiveAnchorBal,
+      anchoredAtMs: effectiveAnchorMs,
+      monthlyCap,
+      refreshDay,
+      autoResetOnRefresh,
+      lastRefreshMs,
+      nextRefreshMs,
+      daysUntilRefresh,
+      spentSinceAnchor: round2(spentSinceAnchor),
+      spentSinceCycle: round2(spentSinceCycle),
+      remainingCredits,
+      ringFillPct,
+      spentToday: round2(spentToday),
+      spent7d: round2(spent7d),
+      spent30d: round2(spent30d),
+      spentAll: round2(spentAll),
+      avgDailyBurn7d,
+      estDaysLeft
+    };
+  }
   #buildDeltaPairs(samplesList, sortedPoolCalls, is5h) {
     const pairs = [];
     for (let i = 1; i < samplesList.length; i++) {
       const prev = samplesList[i - 1];
       const curr = samplesList[i];
       if (is5h) {
-        if (!prev.blockStartMs || prev.blockStartMs !== curr.blockStartMs) continue;
+        const sameBlock = prev.blockStartMs !== null && prev.blockStartMs === curr.blockStartMs;
+        const idleToBlock = prev.blockStartMs === null && prev.nativeRemainingPct === 100 && curr.blockStartMs !== null && prev.timestampMs <= curr.blockStartMs;
+        if (!sameBlock && !idleToBlock) continue;
       } else {
         if (curr.timestampMs - prev.timestampMs > WINDOW_WEEKLY_MS) continue;
       }
@@ -17571,6 +17738,7 @@ var QuotaEstimator = class {
         nextRecoverMs,
         observedHit5hUsd: is5h ? observedHit5hUsd[def.pool] : null,
         sampleCount: samplesList.length,
+        samples: samplesList,
         fittedPairsCount: pairs.length,
         fittedWeights,
         burnUsdPerHr,
@@ -17586,9 +17754,17 @@ var QuotaEstimator = class {
     ]) {
       const r5 = out[k5h];
       const rW = out[kWk];
-      if (r5 && rW && rW.remainingPct < r5.rawRemainingPct) {
-        r5.remainingPct = rW.remainingPct;
+      if (!r5 || !rW) continue;
+      if (rW.remainingPct <= 0) {
+        r5.remainingPct = 0;
         r5.isWeeklyCapped = true;
+      } else {
+        const weeklyRemUsd = rW.remainingPct / 100 * rW.limitUsd;
+        const fiveHourRemUsd = r5.rawRemainingPct / 100 * r5.limitUsd;
+        if (weeklyRemUsd < fiveHourRemUsd) {
+          r5.remainingPct = round1(Math.max(0, Math.min(r5.rawRemainingPct, weeklyRemUsd / r5.limitUsd * 100)));
+          r5.isWeeklyCapped = true;
+        }
       }
     }
     return out;
@@ -17596,10 +17772,295 @@ var QuotaEstimator = class {
 };
 
 // server/usage_store.mjs
+import { existsSync as existsSync3, readdirSync as readdirSync2, readFileSync as readFileSync3, statSync as statSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename2, join as join3 } from "node:path";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+
+// server/buddy_store.mjs
 import { existsSync as existsSync2, readdirSync, readFileSync as readFileSync2, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join as join2 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+function collapseHome(p) {
+  if (!p) return "No Workspace";
+  const home = homedir();
+  if (p === home) return "~";
+  if (p.startsWith(home + "/")) return "~/" + p.slice(home.length + 1);
+  return p;
+}
+function decodeUuidV7Ms(id, fallbackMs) {
+  if (typeof id === "string" && /^[0-9a-f]{12}/i.test(id)) {
+    const ms = parseInt(id.slice(0, 12), 16);
+    if (Number.isFinite(ms) && ms >= 15778368e5 && ms <= 20512224e5) {
+      return ms;
+    }
+  }
+  return fallbackMs;
+}
+function extractTextSnippet(msg) {
+  if (!msg) return "";
+  if (typeof msg.content === "string") return msg.content.trim().slice(0, 80);
+  if (Array.isArray(msg.content)) {
+    for (const part of msg.content) {
+      if (part && typeof part.text === "string" && part.text.trim()) {
+        return part.text.trim().slice(0, 80);
+      }
+    }
+  }
+  return "";
+}
+var BuddyStore = class {
+  #codebuddyDir;
+  #workbuddyDir;
+  #cbCache = /* @__PURE__ */ new Map();
+  // filePath -> { mtimeMs, size, calls, convMeta }
+  #wbCache = null;
+  // { key, calls, convMeta }
+  constructor({ codebuddyDir, workbuddyDir } = {}) {
+    this.#codebuddyDir = codebuddyDir || process.env.CODEBUDDY_DIR || join2(homedir(), ".codebuddy");
+    this.#workbuddyDir = workbuddyDir || process.env.WORKBUDDY_DIR || join2(homedir(), ".workbuddy");
+  }
+  #parseCodeBuddyFile(filePath) {
+    const calls = [];
+    let sessionId = basename(filePath, ".jsonl");
+    let cwd = "";
+    let title = "";
+    let text;
+    try {
+      text = readFileSync2(filePath, "utf-8");
+    } catch {
+      return null;
+    }
+    const lines = text.split("\n");
+    for (const line of lines) {
+      if (!line) continue;
+      if (!line.includes("rawUsage") && title && cwd) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!cwd && obj.cwd) cwd = String(obj.cwd);
+      if (obj.sessionId) sessionId = String(obj.sessionId);
+      if (!title && (obj.type === "user" || obj.message?.role === "user")) {
+        const snip = extractTextSnippet(obj.message || obj);
+        if (snip) title = snip.replace(/\s+/g, " ");
+      }
+      const pd = obj.providerData;
+      const ru = pd?.rawUsage;
+      if (!ru || typeof ru !== "object") continue;
+      const ts = Number(obj.timestamp) || 0;
+      const cached2 = Number(
+        ru.prompt_cache_hit_tokens ?? ru.cache_read_input_tokens ?? ru.prompt_tokens_details?.cached_tokens ?? 0
+      );
+      const promptTokens = Number(ru.prompt_tokens || 0);
+      const uncached = ru.prompt_cache_miss_tokens !== void 0 ? Number(ru.prompt_cache_miss_tokens) || 0 : Math.max(0, promptTokens - cached2);
+      const output = Number(ru.completion_tokens || 0);
+      const thinking = Number(
+        ru.completion_thinking_tokens ?? ru.completion_tokens_details?.reasoning_tokens ?? 0
+      );
+      const response = Math.max(0, output - thinking);
+      const latencyMs = Number(ru.model_calls?.[0]?.duration_ms || 0);
+      const credits = Number(ru.credit) || 0;
+      const model = String(pd.model || pd.requestModelName || "codebuddy");
+      const requestId = String(pd.conversationRequestId || obj.id || `${sessionId}:${calls.length}`);
+      const ws2 = collapseHome(cwd);
+      const projName = cwd ? basename(cwd) || "CodeBuddy" : "CodeBuddy";
+      const convId2 = `cb:${sessionId}`;
+      calls.push({
+        source: "codebuddy",
+        pool: "codebuddy",
+        requestId,
+        conversationId: convId2,
+        rootConversationId: convId2,
+        idx: calls.length,
+        turnId: requestId,
+        timestampMs: ts,
+        model,
+        uncached,
+        cached: cached2,
+        output,
+        thinking,
+        response,
+        latencyMs,
+        credits,
+        costUsd: 0,
+        cacheSavedUsd: 0,
+        workspace: ws2,
+        projectId: `cb:${ws2}`,
+        projectName: projName,
+        title: title || `CodeBuddy ${sessionId.slice(0, 8)}`
+      });
+    }
+    const ws = collapseHome(cwd);
+    const convId = `cb:${sessionId}`;
+    return {
+      calls,
+      convMeta: {
+        conversationId: convId,
+        title: title || `CodeBuddy ${sessionId.slice(0, 8)}`,
+        workspace: ws,
+        projectId: `cb:${ws}`,
+        projectName: cwd ? basename(cwd) || "CodeBuddy" : "CodeBuddy"
+      }
+    };
+  }
+  #readCodeBuddy() {
+    const projectsDir = join2(this.#codebuddyDir, "projects");
+    const allCalls = [];
+    const seenFiles = /* @__PURE__ */ new Set();
+    if (!existsSync2(projectsDir)) return allCalls;
+    let projDirs = [];
+    try {
+      projDirs = readdirSync(projectsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    } catch {
+      return allCalls;
+    }
+    for (const dir of projDirs) {
+      const fullDir = join2(projectsDir, dir.name);
+      let files = [];
+      try {
+        files = readdirSync(fullDir).filter((f) => f.endsWith(".jsonl"));
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        const filePath = join2(fullDir, f);
+        seenFiles.add(filePath);
+        let st;
+        try {
+          st = statSync(filePath);
+        } catch {
+          continue;
+        }
+        const cached2 = this.#cbCache.get(filePath);
+        let parsed;
+        if (cached2 && cached2.mtimeMs === st.mtimeMs && cached2.size === st.size) {
+          parsed = cached2;
+        } else {
+          const res = this.#parseCodeBuddyFile(filePath);
+          if (res) {
+            parsed = { mtimeMs: st.mtimeMs, size: st.size, ...res };
+            this.#cbCache.set(filePath, parsed);
+          } else if (cached2) {
+            parsed = cached2;
+          } else {
+            continue;
+          }
+        }
+        for (const c of parsed.calls) allCalls.push(c);
+      }
+    }
+    for (const k of this.#cbCache.keys()) {
+      if (!seenFiles.has(k)) this.#cbCache.delete(k);
+    }
+    return allCalls;
+  }
+  #readWorkBuddy() {
+    const dbPath = join2(this.#workbuddyDir, "workbuddy.db");
+    if (!existsSync2(dbPath)) return [];
+    let key = "";
+    try {
+      const st = statSync(dbPath);
+      key = `${st.mtimeMs}:${st.size}`;
+      const walPath = `${dbPath}-wal`;
+      if (existsSync2(walPath)) {
+        const wst = statSync(walPath);
+        key += `|${wst.mtimeMs}:${wst.size}`;
+      }
+    } catch {
+      return [];
+    }
+    if (this.#wbCache && this.#wbCache.key === key) {
+      return this.#wbCache.calls;
+    }
+    const calls = [];
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const rows = db.prepare(
+        `SELECT u.session_id, u.updated_at, u.credit_json, s.title, s.custom_title, s.cwd, s.model
+           FROM session_usage u
+           LEFT JOIN sessions s ON u.session_id = s.id`
+      ).all();
+      for (const r of rows) {
+        if (!r.credit_json) continue;
+        let creditMap;
+        try {
+          creditMap = JSON.parse(r.credit_json);
+        } catch {
+          continue;
+        }
+        if (!creditMap || typeof creditMap !== "object") continue;
+        const fallbackMs = Number(r.updated_at) || 0;
+        const cwd = r.cwd ? String(r.cwd) : "";
+        const ws = collapseHome(cwd);
+        const projName = cwd ? basename(cwd) || "CodeBuddy" : "CodeBuddy";
+        const title = String(r.custom_title || r.title || String(r.session_id).slice(0, 8));
+        const model = String(r.model || "codebuddy");
+        const convId = `wb:${r.session_id}`;
+        let idx = 0;
+        for (const [reqId, rawCr] of Object.entries(creditMap)) {
+          const credits = Number(rawCr) || 0;
+          if (credits <= 0) continue;
+          const ts = decodeUuidV7Ms(reqId, fallbackMs);
+          calls.push({
+            source: "codebuddy",
+            pool: "codebuddy",
+            requestId: reqId,
+            conversationId: convId,
+            rootConversationId: convId,
+            idx: idx++,
+            turnId: reqId,
+            timestampMs: ts,
+            model,
+            uncached: 0,
+            cached: 0,
+            output: 0,
+            thinking: 0,
+            response: 0,
+            latencyMs: 0,
+            credits,
+            costUsd: 0,
+            cacheSavedUsd: 0,
+            workspace: ws,
+            projectId: `cb:${ws}`,
+            projectName: projName,
+            title
+          });
+        }
+      }
+      this.#wbCache = { key, calls };
+    } catch {
+      return this.#wbCache ? this.#wbCache.calls : [];
+    } finally {
+      try {
+        db?.close();
+      } catch {
+      }
+    }
+    return calls;
+  }
+  refresh() {
+    const cbCalls = this.#readCodeBuddy();
+    const wbCalls = this.#readWorkBuddy();
+    const seen = /* @__PURE__ */ new Set();
+    const merged = [];
+    for (const c of cbCalls) {
+      if (c.requestId && seen.has(c.requestId)) continue;
+      if (c.requestId) seen.add(c.requestId);
+      merged.push(c);
+    }
+    for (const c of wbCalls) {
+      if (c.requestId && seen.has(c.requestId)) continue;
+      if (c.requestId) seen.add(c.requestId);
+      merged.push(c);
+    }
+    return merged;
+  }
+};
 
 // server/pricing.mjs
 var RATES = {
@@ -17828,6 +18289,7 @@ function classifyPool(modelName, modelEnum) {
 
 // server/usage_store.mjs
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var BUDDY_ID_RE = /^(?:cb|wb):[A-Za-z0-9_.-]{4,128}$/;
 var QUOTA_ERR_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
 var TEXT_DECODER2 = new TextDecoder("utf-8", { fatal: false });
 function safeDecode3(s) {
@@ -17847,7 +18309,7 @@ function formatWorkspaceLabel(workspaceUrisJson) {
     return "No Workspace";
   }
   if (uris.length === 0) return "No Workspace";
-  const home = homedir();
+  const home = homedir2();
   const labels = uris.map((u) => {
     const raw = String(u).replace(/^file:\/\//, "");
     const p = safeDecode3(raw);
@@ -17872,46 +18334,50 @@ function localHourKey(ms) {
   const h = String(d.getHours()).padStart(2, "0");
   return `${y}-${m}-${day} ${h}:00`;
 }
-function localStartOfTodayMs(nowMs) {
+function localStartOfTodayMs2(nowMs) {
   const d = new Date(nowMs);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
 }
+function round22(v) {
+  return Math.round((Number(v) || 0) * 100) / 100;
+}
 function roundUsd(v) {
-  return Math.round(v * 1e4) / 1e4;
+  return Math.round((Number(v) || 0) * 1e4) / 1e4;
 }
 var UsageStore = class {
   #agyDir;
   #configDir;
+  #buddyStore;
   #dbCache = /* @__PURE__ */ new Map();
-  // dbPath -> { mtimeMs, size, calls, enumNames, quotaHits }
   #summaries = /* @__PURE__ */ new Map();
-  // conversationId -> summary
   #projectNames = /* @__PURE__ */ new Map();
-  // projectId -> name
+  #agyCalls = [];
+  #buddyCalls = [];
   #allCalls = [];
   #quotaHitTimestampsMs = [];
   #lastRefreshMs = 0;
-  constructor({ agyDir, configDir } = {}) {
-    this.#agyDir = agyDir || process.env.AGY_DATA_DIR || join2(homedir(), ".gemini", "antigravity");
-    this.#configDir = configDir || process.env.AGY_CONFIG_DIR || join2(homedir(), ".gemini", "config");
+  constructor({ agyDir, configDir, codebuddyDir, workbuddyDir } = {}) {
+    this.#agyDir = agyDir || process.env.AGY_DATA_DIR || join3(homedir2(), ".gemini", "antigravity");
+    this.#configDir = configDir || process.env.AGY_CONFIG_DIR || join3(homedir2(), ".gemini", "config");
+    this.#buddyStore = new BuddyStore({ codebuddyDir, workbuddyDir });
   }
   get agyDir() {
     return this.#agyDir;
   }
   #readProjectNames() {
-    const projectsDir = join2(this.#configDir, "projects");
+    const projectsDir = join3(this.#configDir, "projects");
     const map = /* @__PURE__ */ new Map([
       ["default-cli-project", "CLI Project"],
       ["outside-of-project", "Outside of Project"]
     ]);
-    if (!existsSync2(projectsDir)) return map;
+    if (!existsSync3(projectsDir)) return map;
     try {
-      const files = readdirSync(projectsDir).filter((f) => f.endsWith(".json"));
+      const files = readdirSync2(projectsDir).filter((f) => f.endsWith(".json"));
       for (const f of files) {
         try {
-          const data = JSON.parse(readFileSync2(join2(projectsDir, f), "utf-8"));
-          const id = data?.id || basename(f, ".json");
+          const data = JSON.parse(readFileSync3(join3(projectsDir, f), "utf-8"));
+          const id = data?.id || basename2(f, ".json");
           if (data?.name) map.set(id, data.name);
         } catch {
         }
@@ -17921,12 +18387,12 @@ var UsageStore = class {
     return map;
   }
   #readSummaries() {
-    const sumPath = join2(this.#agyDir, "conversation_summaries.db");
-    if (!existsSync2(sumPath)) return /* @__PURE__ */ new Map();
+    const sumPath = join3(this.#agyDir, "conversation_summaries.db");
+    if (!existsSync3(sumPath)) return /* @__PURE__ */ new Map();
     const map = /* @__PURE__ */ new Map();
     let db;
     try {
-      db = new DatabaseSync(sumPath, { readOnly: true });
+      db = new DatabaseSync2(sumPath, { readOnly: true });
       const rows = db.prepare(
         `SELECT conversation_id, title, workspace_uris, project_id, parent_conversation_id, step_count, last_modified_time
            FROM conversation_summaries`
@@ -17958,7 +18424,7 @@ var UsageStore = class {
     const calls = [];
     const quotaHits = [];
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      db = new DatabaseSync2(dbPath, { readOnly: true });
       const turnTimestamps = /* @__PURE__ */ new Map();
       try {
         const stepRows = db.prepare("SELECT metadata, error_details FROM steps WHERE metadata IS NOT NULL").all();
@@ -18006,6 +18472,7 @@ var UsageStore = class {
           ts = lastKnownTs;
         }
         calls.push({
+          source: "antigravity",
           conversationId: convId,
           idx: Number(r.idx),
           turnId: g.turnId,
@@ -18018,7 +18485,8 @@ var UsageStore = class {
           output: g.output,
           thinking: g.thinking,
           response: g.response,
-          latencyMs: g.latencyMs
+          latencyMs: g.latencyMs,
+          credits: 0
         });
       }
     } catch {
@@ -18032,23 +18500,23 @@ var UsageStore = class {
     return { calls, enumNames, quotaHits };
   }
   refresh() {
-    const convDir = join2(this.#agyDir, "conversations");
+    const convDir = join3(this.#agyDir, "conversations");
     const summaries = this.#readSummaries();
     this.#summaries = summaries;
     this.#projectNames = this.#readProjectNames();
     const dynamicEnumMap = /* @__PURE__ */ new Map();
-    const allCalls = [];
+    const agyCalls = [];
     const quotaHitTimestampsMs = [];
     const seenPaths = /* @__PURE__ */ new Set();
-    if (existsSync2(convDir)) {
-      const files = readdirSync(convDir).filter((f) => f.endsWith(".db"));
+    if (existsSync3(convDir)) {
+      const files = readdirSync2(convDir).filter((f) => f.endsWith(".db"));
       for (const file of files) {
-        const dbPath = join2(convDir, file);
+        const dbPath = join3(convDir, file);
         seenPaths.add(dbPath);
-        const convId = basename(file, ".db");
+        const convId = basename2(file, ".db");
         let st;
         try {
-          st = statSync(dbPath);
+          st = statSync2(dbPath);
         } catch {
           continue;
         }
@@ -18073,7 +18541,7 @@ var UsageStore = class {
           dynamicEnumMap.set(k, v);
         }
         for (const c of parsed.calls) {
-          allCalls.push(c);
+          agyCalls.push(c);
         }
         if (parsed.quotaHits) {
           for (const ts of parsed.quotaHits) quotaHitTimestampsMs.push(ts);
@@ -18100,7 +18568,7 @@ var UsageStore = class {
       rootParentMap.set(cid, curr);
       return curr;
     };
-    for (const c of allCalls) {
+    for (const c of agyCalls) {
       c.model = resolveModelName(c.modelNameF3, c.modelNameF19, c.modelEnum, dynamicEnumMap);
       c.pool = classifyPool(c.model, c.modelEnum);
       c.rootConversationId = resolveRootParent(c.conversationId);
@@ -18108,7 +18576,10 @@ var UsageStore = class {
       c.costUsd = costUsd;
       c.cacheSavedUsd = cacheSavedUsd;
     }
-    this.#allCalls = allCalls;
+    const buddyCalls = this.#buddyStore.refresh();
+    this.#agyCalls = agyCalls;
+    this.#buddyCalls = buddyCalls;
+    this.#allCalls = agyCalls.concat(buddyCalls);
     this.#quotaHitTimestampsMs = quotaHitTimestampsMs;
     this.#lastRefreshMs = Date.now();
     return this.#allCalls;
@@ -18119,12 +18590,18 @@ var UsageStore = class {
     }
     return this.#allCalls;
   }
+  getBuddyCalls() {
+    if (this.#lastRefreshMs === 0) {
+      this.refresh();
+    }
+    return this.#buddyCalls;
+  }
   #getRangeStartMs(range, nowMs) {
     switch (range) {
       case "5h":
         return nowMs - 5 * 3600 * 1e3;
       case "today":
-        return localStartOfTodayMs(nowMs);
+        return localStartOfTodayMs2(nowMs);
       case "7d":
         return nowMs - 7 * 86400 * 1e3;
       case "30d":
@@ -18134,32 +18611,58 @@ var UsageStore = class {
         return 0;
     }
   }
-  #resolveProjectInfo(rootId, convId) {
-    const rootSum = this.#summaries.get(rootId) || this.#summaries.get(convId);
+  #resolveMeta(c) {
+    if (c.source === "codebuddy") {
+      return {
+        source: "codebuddy",
+        projectId: c.projectId,
+        projectName: c.projectName,
+        workspace: c.workspace,
+        title: c.title
+      };
+    }
+    const rootId = c.rootConversationId;
+    const rootSum = this.#summaries.get(rootId) || this.#summaries.get(c.conversationId);
     const projectId = rootSum?.projectId || "outside-of-project";
     const workspace = rootSum?.workspace || "No Workspace";
     let name = this.#projectNames.get(projectId);
     if (!name) {
       name = workspace !== "No Workspace" ? workspace : projectId;
     }
-    return { projectId, projectName: name, workspace };
+    return {
+      source: "antigravity",
+      projectId,
+      projectName: name,
+      workspace,
+      title: rootSum?.title || rootId.slice(0, 8)
+    };
   }
-  getOverview({ range = "7d", workspace = "", pool = "all", projectId = "", search = "", sortBy = "tokens" } = {}, quotaEstimator2) {
+  getOverview({
+    range = "7d",
+    source = "all",
+    workspace = "",
+    pool = "all",
+    projectId = "",
+    search = "",
+    sortBy = "tokens"
+  } = {}, quotaEstimator2) {
     const nowMs = Date.now();
     const allCalls = this.refresh();
     const startMs = this.#getRangeStartMs(range, nowMs);
     const searchLower = (search || "").trim().toLowerCase();
     const workspaceSet = /* @__PURE__ */ new Set();
     for (const c of allCalls) {
-      const { workspace: ws } = this.#resolveProjectInfo(c.rootConversationId, c.conversationId);
+      if (source !== "all" && c.source !== source) continue;
+      const { workspace: ws } = this.#resolveMeta(c);
       if (ws) workspaceSet.add(ws);
     }
     const workspaces = Array.from(workspaceSet).sort();
     const filteredCalls = [];
     for (const c of allCalls) {
+      if (source !== "all" && c.source !== source) continue;
       if (startMs > 0 && c.timestampMs < startMs) continue;
       if (pool !== "all" && c.pool !== pool) continue;
-      const { workspace: ws } = this.#resolveProjectInfo(c.rootConversationId, c.conversationId);
+      const { workspace: ws } = this.#resolveMeta(c);
       if (workspace && ws !== workspace) continue;
       filteredCalls.push(c);
     }
@@ -18172,10 +18675,12 @@ var UsageStore = class {
     let latencyCount = 0;
     let geminiTokens = 0;
     let claudeGptTokens = 0;
+    let buddyTokens = 0;
     let totalCostUsd = 0;
     let totalCacheSavedUsd = 0;
     let geminiCostUsd = 0;
     let claudeGptCostUsd = 0;
+    let totalCredits = 0;
     const activeConvs = /* @__PURE__ */ new Set();
     const useHourly = range === "5h" || range === "today";
     const bucketMap = /* @__PURE__ */ new Map();
@@ -18184,10 +18689,8 @@ var UsageStore = class {
     const convMap = /* @__PURE__ */ new Map();
     for (const c of filteredCalls) {
       const total = c.uncached + c.cached + c.output;
-      const { projectId: pId, projectName, workspace: ws } = this.#resolveProjectInfo(
-        c.rootConversationId,
-        c.conversationId
-      );
+      const cr = Number(c.credits) || 0;
+      const meta2 = this.#resolveMeta(c);
       totalUncached += c.uncached;
       totalCached += c.cached;
       totalOutput += c.output;
@@ -18195,6 +18698,7 @@ var UsageStore = class {
       totalResponse += c.response;
       totalCostUsd += c.costUsd;
       totalCacheSavedUsd += c.cacheSavedUsd;
+      totalCredits += cr;
       if (c.latencyMs > 0) {
         totalLatencyMs += c.latencyMs;
         latencyCount++;
@@ -18205,6 +18709,8 @@ var UsageStore = class {
       } else if (c.pool === "claude_gpt") {
         claudeGptTokens += total;
         claudeGptCostUsd += c.costUsd;
+      } else if (c.pool === "codebuddy") {
+        buddyTokens += total;
       }
       activeConvs.add(c.rootConversationId);
       const bKey = useHourly ? localHourKey(c.timestampMs) : localDateKey(c.timestampMs);
@@ -18218,7 +18724,8 @@ var UsageStore = class {
           thinking: 0,
           response: 0,
           calls: 0,
-          costUsd: 0
+          costUsd: 0,
+          credits: 0
         };
         bucketMap.set(bKey, b);
       }
@@ -18228,12 +18735,14 @@ var UsageStore = class {
       b.response += c.response;
       b.calls += 1;
       b.costUsd += c.costUsd;
-      const mKey = `${c.pool}::${c.model}`;
+      b.credits += cr;
+      const mKey = `${c.pool}::${c.source}::${c.model}`;
       let m = modelMap.get(mKey);
       if (!m) {
         m = {
           model: c.model,
           pool: c.pool,
+          source: c.source,
           calls: 0,
           uncached: 0,
           cached: 0,
@@ -18241,7 +18750,8 @@ var UsageStore = class {
           response: 0,
           output: 0,
           total: 0,
-          costUsd: 0
+          costUsd: 0,
+          credits: 0
         };
         modelMap.set(mKey, m);
       }
@@ -18253,12 +18763,14 @@ var UsageStore = class {
       m.output += c.output;
       m.total += total;
       m.costUsd += c.costUsd;
-      let proj = projectMap.get(pId);
+      m.credits += cr;
+      let proj = projectMap.get(meta2.projectId);
       if (!proj) {
         proj = {
-          projectId: pId,
-          name: projectName,
-          workspace: ws,
+          projectId: meta2.projectId,
+          name: meta2.projectName,
+          source: meta2.source,
+          workspace: meta2.workspace,
           rootConvIds: /* @__PURE__ */ new Set(),
           subagentIds: /* @__PURE__ */ new Set(),
           calls: 0,
@@ -18269,11 +18781,13 @@ var UsageStore = class {
           output: 0,
           total: 0,
           costUsd: 0,
+          credits: 0,
           geminiTokens: 0,
           claudeGptTokens: 0,
+          buddyTokens: 0,
           lastActiveMs: c.timestampMs
         };
-        projectMap.set(pId, proj);
+        projectMap.set(meta2.projectId, proj);
       }
       proj.rootConvIds.add(c.rootConversationId);
       if (c.conversationId !== c.rootConversationId) {
@@ -18287,20 +18801,22 @@ var UsageStore = class {
       proj.output += c.output;
       proj.total += total;
       proj.costUsd += c.costUsd;
+      proj.credits += cr;
       if (c.pool === "gemini") proj.geminiTokens += total;
       else if (c.pool === "claude_gpt") proj.claudeGptTokens += total;
+      else if (c.pool === "codebuddy") proj.buddyTokens += total;
       if (c.timestampMs > proj.lastActiveMs) proj.lastActiveMs = c.timestampMs;
-      if (projectId && pId !== projectId) continue;
+      if (projectId && meta2.projectId !== projectId) continue;
       const rootId = c.rootConversationId;
       let conv = convMap.get(rootId);
       if (!conv) {
-        const sum = this.#summaries.get(rootId);
         conv = {
           conversationId: rootId,
-          title: sum?.title || rootId.slice(0, 8),
-          projectId: pId,
-          projectName,
-          workspace: ws,
+          title: meta2.title,
+          source: meta2.source,
+          projectId: meta2.projectId,
+          projectName: meta2.projectName,
+          workspace: meta2.workspace,
           lastActiveMs: c.timestampMs,
           calls: 0,
           uncached: 0,
@@ -18310,6 +18826,7 @@ var UsageStore = class {
           output: 0,
           total: 0,
           costUsd: 0,
+          credits: 0,
           subagentIds: /* @__PURE__ */ new Set(),
           subagentTokens: 0,
           pools: /* @__PURE__ */ new Set()
@@ -18324,6 +18841,7 @@ var UsageStore = class {
       conv.output += c.output;
       conv.total += total;
       conv.costUsd += c.costUsd;
+      conv.credits += cr;
       conv.pools.add(c.pool);
       if (c.timestampMs > conv.lastActiveMs) conv.lastActiveMs = c.timestampMs;
       if (c.conversationId !== rootId) {
@@ -18334,20 +18852,22 @@ var UsageStore = class {
     const totalInput = totalUncached + totalCached;
     const totalTokens = totalInput + totalOutput;
     const cacheHitPct = totalInput > 0 ? Math.round(totalCached / totalInput * 1e3) / 10 : 0;
-    const chart = Array.from(bucketMap.values()).map((b) => ({ ...b, costUsd: roundUsd(b.costUsd) })).sort((a, b) => a.key.localeCompare(b.key));
+    const chart = Array.from(bucketMap.values()).map((b) => ({ ...b, costUsd: roundUsd(b.costUsd), credits: round22(b.credits) })).sort((a, b) => a.key.localeCompare(b.key));
     const models = Array.from(modelMap.values()).map((m) => {
       const mIn = m.uncached + m.cached;
       return {
         ...m,
         costUsd: roundUsd(m.costUsd),
+        credits: round22(m.credits),
         cacheHitPct: mIn > 0 ? Math.round(m.cached / mIn * 1e3) / 10 : 0
       };
-    }).sort((a, b) => b.total - a.total);
+    }).sort((a, b) => b.total - a.total || b.credits - a.credits);
     const projects = Array.from(projectMap.values()).map((p) => {
       const pIn = p.uncached + p.cached;
       return {
         projectId: p.projectId,
         name: p.name,
+        source: p.source,
         workspace: p.workspace,
         conversationsCount: p.rootConvIds.size,
         subagentCount: p.subagentIds.size,
@@ -18359,15 +18879,18 @@ var UsageStore = class {
         output: p.output,
         total: p.total,
         costUsd: roundUsd(p.costUsd),
+        credits: round22(p.credits),
         cacheHitPct: pIn > 0 ? Math.round(p.cached / pIn * 1e3) / 10 : 0,
         geminiTokens: p.geminiTokens,
         claudeGptTokens: p.claudeGptTokens,
+        buddyTokens: p.buddyTokens,
         lastActiveMs: p.lastActiveMs
       };
-    }).sort((a, b) => b.total - a.total);
+    }).sort((a, b) => b.total - a.total || b.credits - a.credits);
     let conversations = Array.from(convMap.values()).map((cv) => ({
       conversationId: cv.conversationId,
       title: cv.title,
+      source: cv.source,
       projectId: cv.projectId,
       projectName: cv.projectName,
       workspace: cv.workspace,
@@ -18380,6 +18903,7 @@ var UsageStore = class {
       output: cv.output,
       total: cv.total,
       costUsd: roundUsd(cv.costUsd),
+      credits: round22(cv.credits),
       subagentCount: cv.subagentIds.size,
       subagentTokens: cv.subagentTokens,
       pools: Array.from(cv.pools)
@@ -18393,14 +18917,16 @@ var UsageStore = class {
       if (sortBy === "recent") return b.lastActiveMs - a.lastActiveMs;
       if (sortBy === "output") return b.output - a.output;
       if (sortBy === "calls") return b.calls - a.calls;
-      return b.total - a.total;
+      return b.total - a.total || b.credits - a.credits;
     });
-    const quotaRings = quotaEstimator2 ? quotaEstimator2.getAllStatuses(allCalls, nowMs, this.#quotaHitTimestampsMs) : null;
+    const quotaRings = quotaEstimator2 ? quotaEstimator2.getAllStatuses(this.#agyCalls, nowMs, this.#quotaHitTimestampsMs) : null;
+    const buddyCredits = quotaEstimator2 ? quotaEstimator2.computeBuddyStatus(this.#buddyCalls, nowMs) : null;
     return {
       generatedAtMs: nowMs,
-      filters: { range, workspace, pool, projectId, search, sortBy },
+      filters: { range, source, workspace, pool, projectId, search, sortBy },
       workspaces,
       quotaRings,
+      buddyCredits,
       kpi: {
         totalTokens,
         totalInput,
@@ -18415,10 +18941,12 @@ var UsageStore = class {
         activeConversations: activeConvs.size,
         geminiTokens,
         claudeGptTokens,
+        buddyTokens,
         totalCostUsd: roundUsd(totalCostUsd),
         totalCacheSavedUsd: roundUsd(totalCacheSavedUsd),
         geminiCostUsd: roundUsd(geminiCostUsd),
-        claudeGptCostUsd: roundUsd(claudeGptCostUsd)
+        claudeGptCostUsd: roundUsd(claudeGptCostUsd),
+        totalCredits: round22(totalCredits)
       },
       chart: {
         granularity: useHourly ? "hour" : "day",
@@ -18431,17 +18959,19 @@ var UsageStore = class {
     };
   }
   getConversationDetail(conversationId) {
-    if (!UUID_RE.test(conversationId || "")) {
+    if (!UUID_RE.test(conversationId || "") && !BUDDY_ID_RE.test(conversationId || "")) {
       throw new Error("Invalid conversationId");
     }
     const allCalls = this.getAllCalls();
     const sum = this.#summaries.get(conversationId);
     const matching = allCalls.filter((c) => c.rootConversationId === conversationId || c.conversationId === conversationId).sort((a, b) => a.timestampMs - b.timestampMs || a.idx - b.idx);
+    const firstMeta = matching[0] ? this.#resolveMeta(matching[0]) : null;
     const subagentMap = /* @__PURE__ */ new Map();
     const turns = matching.map((c) => {
       const isSub = c.conversationId !== conversationId;
       const subSum = isSub ? this.#summaries.get(c.conversationId) : null;
       const total = c.uncached + c.cached + c.output;
+      const cr = Number(c.credits) || 0;
       if (isSub) {
         let sa = subagentMap.get(c.conversationId);
         if (!sa) {
@@ -18455,7 +18985,8 @@ var UsageStore = class {
             response: 0,
             output: 0,
             total: 0,
-            costUsd: 0
+            costUsd: 0,
+            credits: 0
           };
           subagentMap.set(c.conversationId, sa);
         }
@@ -18467,9 +18998,11 @@ var UsageStore = class {
         sa.output += c.output;
         sa.total += total;
         sa.costUsd += c.costUsd;
+        sa.credits += cr;
       }
       return {
         idx: c.idx,
+        source: c.source,
         conversationId: c.conversationId,
         isSubagent: isSub,
         subagentTitle: isSub ? subSum?.title || c.conversationId.slice(0, 8) : null,
@@ -18483,14 +19016,15 @@ var UsageStore = class {
         output: c.output,
         total,
         costUsd: roundUsd(c.costUsd),
+        credits: round22(cr),
         latencyMs: c.latencyMs
       };
     });
     return {
       conversationId,
-      title: sum?.title || conversationId.slice(0, 8),
-      workspace: sum?.workspace || "No Workspace",
-      subagents: Array.from(subagentMap.values()).map((s) => ({ ...s, costUsd: roundUsd(s.costUsd) })).sort((a, b) => b.total - a.total),
+      title: sum?.title || firstMeta?.title || conversationId.slice(0, 8),
+      workspace: sum?.workspace || firstMeta?.workspace || "No Workspace",
+      subagents: Array.from(subagentMap.values()).map((s) => ({ ...s, costUsd: roundUsd(s.costUsd), credits: round22(s.credits) })).sort((a, b) => b.total - a.total || b.credits - a.credits),
       turns: turns.slice(-250),
       totalTurnsCount: turns.length
     };
@@ -18509,12 +19043,12 @@ function parseDataDirArg() {
       if (val) return val;
     }
   }
-  return join3(homedir2(), ".gemini", "antigravity", "plugin_data", "token-usage");
+  return join4(homedir3(), ".gemini", "antigravity", "plugin_data", "token-usage");
 }
 function resolveAppHtmlPath() {
   const override = process.env.TOKEN_USAGE_APP_HTML;
-  if (override && existsSync3(override)) return override;
-  return join3(PLUGIN_ROOT, "dist", "app.html");
+  if (override && existsSync4(override)) return override;
+  return join4(PLUGIN_ROOT, "dist", "app.html");
 }
 function formatCompact(n) {
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
@@ -18537,13 +19071,18 @@ var TOOLS = [
           enum: ["5h", "today", "7d", "30d", "all"],
           description: "Optional initial time range (default: 7d)."
         },
+        source: {
+          type: "string",
+          enum: ["all", "antigravity", "codebuddy"],
+          description: "Optional source filter (default: all)."
+        },
         workspace: {
           type: "string",
           description: "Optional workspace filter label."
         },
         pool: {
           type: "string",
-          enum: ["all", "gemini", "claude_gpt"],
+          enum: ["all", "gemini", "claude_gpt", "codebuddy"],
           description: "Optional model pool filter."
         },
         projectId: {
@@ -18568,8 +19107,9 @@ var TOOLS = [
       type: "object",
       properties: {
         range: { type: "string", enum: ["5h", "today", "7d", "30d", "all"] },
+        source: { type: "string", enum: ["all", "antigravity", "codebuddy"] },
         workspace: { type: "string" },
-        pool: { type: "string", enum: ["all", "gemini", "claude_gpt"] },
+        pool: { type: "string", enum: ["all", "gemini", "claude_gpt", "codebuddy"] },
         projectId: { type: "string" },
         search: { type: "string" },
         sortBy: { type: "string", enum: ["tokens", "recent", "output", "calls"] }
@@ -18664,6 +19204,24 @@ var TOOLS = [
     _meta: {
       ui: { visibility: ["app"] }
     }
+  },
+  {
+    name: "save_buddy_credits",
+    title: "Save CodeBuddy Credits",
+    description: "App-only tool to anchor CodeBuddy shared credit balance, monthly cap, and refresh day.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        remainingCredits: { type: ["number", "null"], minimum: 0 },
+        monthlyCap: { type: ["number", "null"], minimum: 1 },
+        refreshDay: { type: ["number", "null"], minimum: 1, maximum: 28 },
+        autoResetOnRefresh: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    _meta: {
+      ui: { visibility: ["app"] }
+    }
   }
 ];
 var server = new Server(
@@ -18696,10 +19254,10 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     throw new Error(`Unknown resource URI: ${request.params.uri}`);
   }
   const htmlPath = resolveAppHtmlPath();
-  if (!existsSync3(htmlPath)) {
+  if (!existsSync4(htmlPath)) {
     throw new Error(`Built UI bundle not found at ${htmlPath}. Run "npm run build:ui".`);
   }
-  const html = readFileSync3(htmlPath, "utf-8");
+  const html = readFileSync4(htmlPath, "utf-8");
   return {
     contents: [
       {
@@ -18721,6 +19279,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const overview = store.getOverview(
         {
           range: args.range || "7d",
+          source: args.source || "all",
           workspace: args.workspace || "",
           pool: args.pool || "all",
           projectId: args.projectId || "",
@@ -18783,6 +19342,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: "text", text: "Cleared recorded quota checkpoints." }],
         structuredContent: { quotaRings: overview.quotaRings }
+      };
+    }
+    if (name === "save_buddy_credits") {
+      store.refresh();
+      quotaEstimator.saveBuddyCredits({
+        remainingCredits: args.remainingCredits ?? null,
+        monthlyCap: args.monthlyCap ?? null,
+        refreshDay: args.refreshDay ?? null,
+        autoResetOnRefresh: args.autoResetOnRefresh ?? true
+      });
+      const overview = store.getOverview({ range: "7d" }, quotaEstimator);
+      return {
+        content: [{ type: "text", text: "Saved CodeBuddy credit settings." }],
+        structuredContent: { buddyCredits: overview.buddyCredits }
       };
     }
     return {

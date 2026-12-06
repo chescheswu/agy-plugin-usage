@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { BuddyStore } from './buddy_store.mjs';
 import { estimateCallCost } from './pricing.mjs';
 import {
   classifyPool,
@@ -11,6 +12,7 @@ import {
 } from './protobuf.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BUDDY_ID_RE = /^(?:cb|wb):[A-Za-z0-9_.-]{4,128}$/;
 const QUOTA_ERR_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: false });
 
@@ -68,23 +70,31 @@ function localStartOfTodayMs(nowMs) {
   return d.getTime();
 }
 
+function round2(v) {
+  return Math.round((Number(v) || 0) * 100) / 100;
+}
+
 function roundUsd(v) {
-  return Math.round(v * 10000) / 10000;
+  return Math.round((Number(v) || 0) * 10000) / 10000;
 }
 
 export class UsageStore {
   #agyDir;
   #configDir;
-  #dbCache = new Map(); // dbPath -> { mtimeMs, size, calls, enumNames, quotaHits }
-  #summaries = new Map(); // conversationId -> summary
-  #projectNames = new Map(); // projectId -> name
+  #buddyStore;
+  #dbCache = new Map();
+  #summaries = new Map();
+  #projectNames = new Map();
+  #agyCalls = [];
+  #buddyCalls = [];
   #allCalls = [];
   #quotaHitTimestampsMs = [];
   #lastRefreshMs = 0;
 
-  constructor({ agyDir, configDir } = {}) {
+  constructor({ agyDir, configDir, codebuddyDir, workbuddyDir } = {}) {
     this.#agyDir = agyDir || process.env.AGY_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
     this.#configDir = configDir || process.env.AGY_CONFIG_DIR || join(homedir(), '.gemini', 'config');
+    this.#buddyStore = new BuddyStore({ codebuddyDir, workbuddyDir });
   }
 
   get agyDir() {
@@ -212,6 +222,7 @@ export class UsageStore {
         }
 
         calls.push({
+          source: 'antigravity',
           conversationId: convId,
           idx: Number(r.idx),
           turnId: g.turnId,
@@ -225,6 +236,7 @@ export class UsageStore {
           thinking: g.thinking,
           response: g.response,
           latencyMs: g.latencyMs,
+          credits: 0,
         });
       }
     } catch {
@@ -244,7 +256,7 @@ export class UsageStore {
     this.#projectNames = this.#readProjectNames();
 
     const dynamicEnumMap = new Map();
-    const allCalls = [];
+    const agyCalls = [];
     const quotaHitTimestampsMs = [];
     const seenPaths = new Set();
 
@@ -283,7 +295,7 @@ export class UsageStore {
           dynamicEnumMap.set(k, v);
         }
         for (const c of parsed.calls) {
-          allCalls.push(c);
+          agyCalls.push(c);
         }
         if (parsed.quotaHits) {
           for (const ts of parsed.quotaHits) quotaHitTimestampsMs.push(ts);
@@ -313,7 +325,7 @@ export class UsageStore {
       return curr;
     };
 
-    for (const c of allCalls) {
+    for (const c of agyCalls) {
       c.model = resolveModelName(c.modelNameF3, c.modelNameF19, c.modelEnum, dynamicEnumMap);
       c.pool = classifyPool(c.model, c.modelEnum);
       c.rootConversationId = resolveRootParent(c.conversationId);
@@ -322,7 +334,11 @@ export class UsageStore {
       c.cacheSavedUsd = cacheSavedUsd;
     }
 
-    this.#allCalls = allCalls;
+    const buddyCalls = this.#buddyStore.refresh();
+
+    this.#agyCalls = agyCalls;
+    this.#buddyCalls = buddyCalls;
+    this.#allCalls = agyCalls.concat(buddyCalls);
     this.#quotaHitTimestampsMs = quotaHitTimestampsMs;
     this.#lastRefreshMs = Date.now();
     return this.#allCalls;
@@ -333,6 +349,13 @@ export class UsageStore {
       this.refresh();
     }
     return this.#allCalls;
+  }
+
+  getBuddyCalls() {
+    if (this.#lastRefreshMs === 0) {
+      this.refresh();
+    }
+    return this.#buddyCalls;
   }
 
   #getRangeStartMs(range, nowMs) {
@@ -351,19 +374,43 @@ export class UsageStore {
     }
   }
 
-  #resolveProjectInfo(rootId, convId) {
-    const rootSum = this.#summaries.get(rootId) || this.#summaries.get(convId);
+  #resolveMeta(c) {
+    if (c.source === 'codebuddy') {
+      return {
+        source: 'codebuddy',
+        projectId: c.projectId,
+        projectName: c.projectName,
+        workspace: c.workspace,
+        title: c.title,
+      };
+    }
+    const rootId = c.rootConversationId;
+    const rootSum = this.#summaries.get(rootId) || this.#summaries.get(c.conversationId);
     const projectId = rootSum?.projectId || 'outside-of-project';
     const workspace = rootSum?.workspace || 'No Workspace';
     let name = this.#projectNames.get(projectId);
     if (!name) {
       name = workspace !== 'No Workspace' ? workspace : projectId;
     }
-    return { projectId, projectName: name, workspace };
+    return {
+      source: 'antigravity',
+      projectId,
+      projectName: name,
+      workspace,
+      title: rootSum?.title || rootId.slice(0, 8),
+    };
   }
 
   getOverview(
-    { range = '7d', workspace = '', pool = 'all', projectId = '', search = '', sortBy = 'tokens' } = {},
+    {
+      range = '7d',
+      source = 'all',
+      workspace = '',
+      pool = 'all',
+      projectId = '',
+      search = '',
+      sortBy = 'tokens',
+    } = {},
     quotaEstimator
   ) {
     const nowMs = Date.now();
@@ -373,17 +420,18 @@ export class UsageStore {
 
     const workspaceSet = new Set();
     for (const c of allCalls) {
-      const { workspace: ws } = this.#resolveProjectInfo(c.rootConversationId, c.conversationId);
+      if (source !== 'all' && c.source !== source) continue;
+      const { workspace: ws } = this.#resolveMeta(c);
       if (ws) workspaceSet.add(ws);
     }
     const workspaces = Array.from(workspaceSet).sort();
 
-    // Base filter: range + workspace + pool (used for KPIs, chart, models, AND By Project)
     const filteredCalls = [];
     for (const c of allCalls) {
+      if (source !== 'all' && c.source !== source) continue;
       if (startMs > 0 && c.timestampMs < startMs) continue;
       if (pool !== 'all' && c.pool !== pool) continue;
-      const { workspace: ws } = this.#resolveProjectInfo(c.rootConversationId, c.conversationId);
+      const { workspace: ws } = this.#resolveMeta(c);
       if (workspace && ws !== workspace) continue;
       filteredCalls.push(c);
     }
@@ -397,10 +445,12 @@ export class UsageStore {
     let latencyCount = 0;
     let geminiTokens = 0;
     let claudeGptTokens = 0;
+    let buddyTokens = 0;
     let totalCostUsd = 0;
     let totalCacheSavedUsd = 0;
     let geminiCostUsd = 0;
     let claudeGptCostUsd = 0;
+    let totalCredits = 0;
     const activeConvs = new Set();
 
     const useHourly = range === '5h' || range === 'today';
@@ -411,10 +461,8 @@ export class UsageStore {
 
     for (const c of filteredCalls) {
       const total = c.uncached + c.cached + c.output;
-      const { projectId: pId, projectName, workspace: ws } = this.#resolveProjectInfo(
-        c.rootConversationId,
-        c.conversationId
-      );
+      const cr = Number(c.credits) || 0;
+      const meta = this.#resolveMeta(c);
 
       totalUncached += c.uncached;
       totalCached += c.cached;
@@ -423,6 +471,7 @@ export class UsageStore {
       totalResponse += c.response;
       totalCostUsd += c.costUsd;
       totalCacheSavedUsd += c.cacheSavedUsd;
+      totalCredits += cr;
 
       if (c.latencyMs > 0) {
         totalLatencyMs += c.latencyMs;
@@ -434,6 +483,8 @@ export class UsageStore {
       } else if (c.pool === 'claude_gpt') {
         claudeGptTokens += total;
         claudeGptCostUsd += c.costUsd;
+      } else if (c.pool === 'codebuddy') {
+        buddyTokens += total;
       }
       activeConvs.add(c.rootConversationId);
 
@@ -450,6 +501,7 @@ export class UsageStore {
           response: 0,
           calls: 0,
           costUsd: 0,
+          credits: 0,
         };
         bucketMap.set(bKey, b);
       }
@@ -459,14 +511,16 @@ export class UsageStore {
       b.response += c.response;
       b.calls += 1;
       b.costUsd += c.costUsd;
+      b.credits += cr;
 
       // Model
-      const mKey = `${c.pool}::${c.model}`;
+      const mKey = `${c.pool}::${c.source}::${c.model}`;
       let m = modelMap.get(mKey);
       if (!m) {
         m = {
           model: c.model,
           pool: c.pool,
+          source: c.source,
           calls: 0,
           uncached: 0,
           cached: 0,
@@ -475,6 +529,7 @@ export class UsageStore {
           output: 0,
           total: 0,
           costUsd: 0,
+          credits: 0,
         };
         modelMap.set(mKey, m);
       }
@@ -486,14 +541,16 @@ export class UsageStore {
       m.output += c.output;
       m.total += total;
       m.costUsd += c.costUsd;
+      m.credits += cr;
 
       // By Project
-      let proj = projectMap.get(pId);
+      let proj = projectMap.get(meta.projectId);
       if (!proj) {
         proj = {
-          projectId: pId,
-          name: projectName,
-          workspace: ws,
+          projectId: meta.projectId,
+          name: meta.projectName,
+          source: meta.source,
+          workspace: meta.workspace,
           rootConvIds: new Set(),
           subagentIds: new Set(),
           calls: 0,
@@ -504,11 +561,13 @@ export class UsageStore {
           output: 0,
           total: 0,
           costUsd: 0,
+          credits: 0,
           geminiTokens: 0,
           claudeGptTokens: 0,
+          buddyTokens: 0,
           lastActiveMs: c.timestampMs,
         };
-        projectMap.set(pId, proj);
+        projectMap.set(meta.projectId, proj);
       }
       proj.rootConvIds.add(c.rootConversationId);
       if (c.conversationId !== c.rootConversationId) {
@@ -522,23 +581,24 @@ export class UsageStore {
       proj.output += c.output;
       proj.total += total;
       proj.costUsd += c.costUsd;
+      proj.credits += cr;
       if (c.pool === 'gemini') proj.geminiTokens += total;
       else if (c.pool === 'claude_gpt') proj.claudeGptTokens += total;
+      else if (c.pool === 'codebuddy') proj.buddyTokens += total;
       if (c.timestampMs > proj.lastActiveMs) proj.lastActiveMs = c.timestampMs;
 
-      // By Conversation (apply optional projectId drill filter here)
-      if (projectId && pId !== projectId) continue;
+      if (projectId && meta.projectId !== projectId) continue;
 
       const rootId = c.rootConversationId;
       let conv = convMap.get(rootId);
       if (!conv) {
-        const sum = this.#summaries.get(rootId);
         conv = {
           conversationId: rootId,
-          title: sum?.title || rootId.slice(0, 8),
-          projectId: pId,
-          projectName,
-          workspace: ws,
+          title: meta.title,
+          source: meta.source,
+          projectId: meta.projectId,
+          projectName: meta.projectName,
+          workspace: meta.workspace,
           lastActiveMs: c.timestampMs,
           calls: 0,
           uncached: 0,
@@ -548,6 +608,7 @@ export class UsageStore {
           output: 0,
           total: 0,
           costUsd: 0,
+          credits: 0,
           subagentIds: new Set(),
           subagentTokens: 0,
           pools: new Set(),
@@ -562,6 +623,7 @@ export class UsageStore {
       conv.output += c.output;
       conv.total += total;
       conv.costUsd += c.costUsd;
+      conv.credits += cr;
       conv.pools.add(c.pool);
       if (c.timestampMs > conv.lastActiveMs) conv.lastActiveMs = c.timestampMs;
       if (c.conversationId !== rootId) {
@@ -575,7 +637,7 @@ export class UsageStore {
     const cacheHitPct = totalInput > 0 ? Math.round((totalCached / totalInput) * 1000) / 10 : 0;
 
     const chart = Array.from(bucketMap.values())
-      .map((b) => ({ ...b, costUsd: roundUsd(b.costUsd) }))
+      .map((b) => ({ ...b, costUsd: roundUsd(b.costUsd), credits: round2(b.credits) }))
       .sort((a, b) => a.key.localeCompare(b.key));
 
     const models = Array.from(modelMap.values())
@@ -584,10 +646,11 @@ export class UsageStore {
         return {
           ...m,
           costUsd: roundUsd(m.costUsd),
+          credits: round2(m.credits),
           cacheHitPct: mIn > 0 ? Math.round((m.cached / mIn) * 1000) / 10 : 0,
         };
       })
-      .sort((a, b) => b.total - a.total);
+      .sort((a, b) => b.total - a.total || b.credits - a.credits);
 
     const projects = Array.from(projectMap.values())
       .map((p) => {
@@ -595,6 +658,7 @@ export class UsageStore {
         return {
           projectId: p.projectId,
           name: p.name,
+          source: p.source,
           workspace: p.workspace,
           conversationsCount: p.rootConvIds.size,
           subagentCount: p.subagentIds.size,
@@ -606,17 +670,20 @@ export class UsageStore {
           output: p.output,
           total: p.total,
           costUsd: roundUsd(p.costUsd),
+          credits: round2(p.credits),
           cacheHitPct: pIn > 0 ? Math.round((p.cached / pIn) * 1000) / 10 : 0,
           geminiTokens: p.geminiTokens,
           claudeGptTokens: p.claudeGptTokens,
+          buddyTokens: p.buddyTokens,
           lastActiveMs: p.lastActiveMs,
         };
       })
-      .sort((a, b) => b.total - a.total);
+      .sort((a, b) => b.total - a.total || b.credits - a.credits);
 
     let conversations = Array.from(convMap.values()).map((cv) => ({
       conversationId: cv.conversationId,
       title: cv.title,
+      source: cv.source,
       projectId: cv.projectId,
       projectName: cv.projectName,
       workspace: cv.workspace,
@@ -629,6 +696,7 @@ export class UsageStore {
       output: cv.output,
       total: cv.total,
       costUsd: roundUsd(cv.costUsd),
+      credits: round2(cv.credits),
       subagentCount: cv.subagentIds.size,
       subagentTokens: cv.subagentTokens,
       pools: Array.from(cv.pools),
@@ -648,18 +716,22 @@ export class UsageStore {
       if (sortBy === 'recent') return b.lastActiveMs - a.lastActiveMs;
       if (sortBy === 'output') return b.output - a.output;
       if (sortBy === 'calls') return b.calls - a.calls;
-      return b.total - a.total;
+      return b.total - a.total || b.credits - a.credits;
     });
 
     const quotaRings = quotaEstimator
-      ? quotaEstimator.getAllStatuses(allCalls, nowMs, this.#quotaHitTimestampsMs)
+      ? quotaEstimator.getAllStatuses(this.#agyCalls, nowMs, this.#quotaHitTimestampsMs)
+      : null;
+    const buddyCredits = quotaEstimator
+      ? quotaEstimator.computeBuddyStatus(this.#buddyCalls, nowMs)
       : null;
 
     return {
       generatedAtMs: nowMs,
-      filters: { range, workspace, pool, projectId, search, sortBy },
+      filters: { range, source, workspace, pool, projectId, search, sortBy },
       workspaces,
       quotaRings,
+      buddyCredits,
       kpi: {
         totalTokens,
         totalInput,
@@ -674,10 +746,12 @@ export class UsageStore {
         activeConversations: activeConvs.size,
         geminiTokens,
         claudeGptTokens,
+        buddyTokens,
         totalCostUsd: roundUsd(totalCostUsd),
         totalCacheSavedUsd: roundUsd(totalCacheSavedUsd),
         geminiCostUsd: roundUsd(geminiCostUsd),
         claudeGptCostUsd: roundUsd(claudeGptCostUsd),
+        totalCredits: round2(totalCredits),
       },
       chart: {
         granularity: useHourly ? 'hour' : 'day',
@@ -691,7 +765,7 @@ export class UsageStore {
   }
 
   getConversationDetail(conversationId) {
-    if (!UUID_RE.test(conversationId || '')) {
+    if (!UUID_RE.test(conversationId || '') && !BUDDY_ID_RE.test(conversationId || '')) {
       throw new Error('Invalid conversationId');
     }
     const allCalls = this.getAllCalls();
@@ -701,11 +775,13 @@ export class UsageStore {
       .filter((c) => c.rootConversationId === conversationId || c.conversationId === conversationId)
       .sort((a, b) => a.timestampMs - b.timestampMs || a.idx - b.idx);
 
+    const firstMeta = matching[0] ? this.#resolveMeta(matching[0]) : null;
     const subagentMap = new Map();
     const turns = matching.map((c) => {
       const isSub = c.conversationId !== conversationId;
       const subSum = isSub ? this.#summaries.get(c.conversationId) : null;
       const total = c.uncached + c.cached + c.output;
+      const cr = Number(c.credits) || 0;
       if (isSub) {
         let sa = subagentMap.get(c.conversationId);
         if (!sa) {
@@ -720,6 +796,7 @@ export class UsageStore {
             output: 0,
             total: 0,
             costUsd: 0,
+            credits: 0,
           };
           subagentMap.set(c.conversationId, sa);
         }
@@ -731,10 +808,12 @@ export class UsageStore {
         sa.output += c.output;
         sa.total += total;
         sa.costUsd += c.costUsd;
+        sa.credits += cr;
       }
 
       return {
         idx: c.idx,
+        source: c.source,
         conversationId: c.conversationId,
         isSubagent: isSub,
         subagentTitle: isSub ? subSum?.title || c.conversationId.slice(0, 8) : null,
@@ -748,17 +827,18 @@ export class UsageStore {
         output: c.output,
         total,
         costUsd: roundUsd(c.costUsd),
+        credits: round2(cr),
         latencyMs: c.latencyMs,
       };
     });
 
     return {
       conversationId,
-      title: sum?.title || conversationId.slice(0, 8),
-      workspace: sum?.workspace || 'No Workspace',
+      title: sum?.title || firstMeta?.title || conversationId.slice(0, 8),
+      workspace: sum?.workspace || firstMeta?.workspace || 'No Workspace',
       subagents: Array.from(subagentMap.values())
-        .map((s) => ({ ...s, costUsd: roundUsd(s.costUsd) }))
-        .sort((a, b) => b.total - a.total),
+        .map((s) => ({ ...s, costUsd: roundUsd(s.costUsd), credits: round2(s.credits) }))
+        .sort((a, b) => b.total - a.total || b.credits - a.credits),
       turns: turns.slice(-250),
       totalTurnsCount: turns.length,
     };

@@ -70,6 +70,12 @@ function round4(v) {
   return Math.round((Number(v) || 0) * 10000) / 10000;
 }
 
+function localStartOfTodayMs(nowMs) {
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
 export function percentile(sortedAsc, p) {
   if (!sortedAsc || sortedAsc.length === 0) return 0;
   if (sortedAsc.length === 1) return sortedAsc[0];
@@ -151,9 +157,6 @@ function computeHit5hUsd(sortedPoolCalls, hitTimestamps) {
   return maxAtHit > 0 ? round2(maxAtHit) : null;
 }
 
-/**
- * Solve 3x3 linear system A * x = b via Gaussian elimination with partial pivoting.
- */
 function solveLinear3x3(A, b) {
   const M = [
     [A[0][0], A[0][1], A[0][2], b[0]],
@@ -182,10 +185,6 @@ function solveLinear3x3(A, b) {
   return [M[0][3], M[1][3], M[2][3]];
 }
 
-/**
- * Prior-centered Ridge regression:
- * (X^T X + lambda * I)(w - w0) = X^T (y - X w0), clamped non-negative.
- */
 export function solvePriorRidge3x3(pairs, priorRates, lambda = 0.5) {
   if (!pairs || pairs.length === 0) return null;
 
@@ -247,16 +246,41 @@ function predictPctFromCalls(calls, weights) {
   return (u / 1e6) * weights[0] + (ca / 1e6) * weights[1] + (o / 1e6) * weights[2];
 }
 
+function normalizeBlockStartMs(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function dedupSamples(list) {
+  const out = [];
+  for (const item of list) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.nativeRemainingPct === item.nativeRemainingPct &&
+      prev.blockStartMs === item.blockStartMs
+    ) {
+      out[out.length - 1] = item;
+    } else {
+      out.push(item);
+    }
+  }
+  return out.slice(-10);
+}
+
 export class QuotaEstimator {
   #filePath;
   #customLimits;
   #samples;
+  #buddyCredits;
 
   constructor(dataDir) {
     this.#filePath = dataDir ? join(dataDir, 'estimated_limits.json') : null;
     const loaded = this.#load();
     this.#customLimits = loaded.customLimits;
     this.#samples = loaded.samples;
+    this.#buddyCredits = loaded.buddyCredits;
   }
 
   get filePath() {
@@ -264,15 +288,15 @@ export class QuotaEstimator {
   }
 
   #load() {
-    const empty = { customLimits: {}, samples: {} };
+    const empty = { customLimits: {}, samples: {}, buddyCredits: null };
     if (!this.#filePath || !existsSync(this.#filePath)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(this.#filePath, 'utf-8'));
       const customLimits = {};
       const samples = {};
 
-      // Support both new nested format and legacy flat { gemini_5h: 25 } format
-      const rawLimits = parsed?.customLimits && typeof parsed.customLimits === 'object' ? parsed.customLimits : parsed;
+      const rawLimits =
+        parsed?.customLimits && typeof parsed.customLimits === 'object' ? parsed.customLimits : parsed;
       for (const def of RING_DEFS) {
         const val = Number(rawLimits?.[def.key]);
         if (Number.isFinite(val) && val > 0) {
@@ -280,7 +304,7 @@ export class QuotaEstimator {
         }
         const rawList = parsed?.samples?.[def.key];
         if (Array.isArray(rawList)) {
-          samples[def.key] = rawList
+          const cleanList = rawList
             .filter(
               (s) =>
                 s &&
@@ -291,13 +315,30 @@ export class QuotaEstimator {
               id: String(s.id || `${s.timestampMs}`),
               timestampMs: Number(s.timestampMs),
               nativeRemainingPct: Math.max(0, Math.min(100, Number(s.nativeRemainingPct))),
-              blockStartMs: Number.isFinite(Number(s.blockStartMs)) ? Number(s.blockStartMs) : null,
+              blockStartMs: normalizeBlockStartMs(s.blockStartMs),
             }))
-            .sort((a, b) => a.timestampMs - b.timestampMs)
-            .slice(-10);
+            .sort((a, b) => a.timestampMs - b.timestampMs);
+          samples[def.key] = dedupSamples(cleanList);
         }
       }
-      return { customLimits, samples };
+
+      let buddyCredits = null;
+      const rawBc = parsed?.buddyCredits;
+      if (rawBc && typeof rawBc === 'object') {
+        const bal = Number(rawBc.anchoredBalance);
+        const at = Number(rawBc.anchoredAtMs);
+        const mCap = Number(rawBc.monthlyCap ?? rawBc.budgetCredits);
+        const rDay = Number(rawBc.refreshDay);
+        buddyCredits = {
+          anchoredBalance: Number.isFinite(bal) && bal >= 0 ? round2(bal) : null,
+          anchoredAtMs: Number.isFinite(at) && at > 0 ? at : null,
+          monthlyCap: Number.isFinite(mCap) && mCap > 0 ? round2(mCap) : 4000,
+          refreshDay: Number.isFinite(rDay) ? Math.max(1, Math.min(28, Math.round(rDay))) : 4,
+          autoResetOnRefresh: rawBc.autoResetOnRefresh !== false,
+        };
+      }
+
+      return { customLimits, samples, buddyCredits };
     } catch {
       return empty;
     }
@@ -309,7 +350,15 @@ export class QuotaEstimator {
     const tmp = `${this.#filePath}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(
       tmp,
-      JSON.stringify({ customLimits: this.#customLimits, samples: this.#samples }, null, 2),
+      JSON.stringify(
+        {
+          customLimits: this.#customLimits,
+          samples: this.#samples,
+          buddyCredits: this.#buddyCredits,
+        },
+        null,
+        2
+      ),
       'utf-8'
     );
     renameSync(tmp, this.#filePath);
@@ -361,14 +410,15 @@ export class QuotaEstimator {
     }
 
     const list = Array.isArray(this.#samples[ringKey]) ? [...this.#samples[ringKey]] : [];
-    list.push({
+    const entry = {
       id: `${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
       timestampMs: nowMs,
       nativeRemainingPct: round1(pct),
       blockStartMs,
-    });
+    };
+    list.push(entry);
     list.sort((a, b) => a.timestampMs - b.timestampMs);
-    this.#samples[ringKey] = list.slice(-10);
+    this.#samples[ringKey] = dedupSamples(list);
     this.#persist();
     return this.#samples[ringKey];
   }
@@ -383,13 +433,167 @@ export class QuotaEstimator {
     return this.#samples;
   }
 
+  saveBuddyCredits(
+    { remainingCredits, monthlyCap = null, refreshDay = null, autoResetOnRefresh = true },
+    nowMs = Date.now()
+  ) {
+    const prev = this.#buddyCredits || {
+      anchoredBalance: null,
+      anchoredAtMs: null,
+      monthlyCap: 4000,
+      refreshDay: 4,
+      autoResetOnRefresh: true,
+    };
+
+    const nextCap =
+      monthlyCap !== null && monthlyCap !== undefined && monthlyCap !== '' && Number(monthlyCap) > 0
+        ? round2(Number(monthlyCap))
+        : prev.monthlyCap || 4000;
+    const nextDay =
+      refreshDay !== null && refreshDay !== undefined && refreshDay !== ''
+        ? Math.max(1, Math.min(28, Math.round(Number(refreshDay))))
+        : prev.refreshDay || 4;
+    const nextAuto = typeof autoResetOnRefresh === 'boolean' ? autoResetOnRefresh : prev.autoResetOnRefresh !== false;
+
+    let nextBal = prev.anchoredBalance;
+    let nextAt = prev.anchoredAtMs;
+    if (remainingCredits !== null && remainingCredits !== undefined && remainingCredits !== '') {
+      const bal = Number(remainingCredits);
+      if (!Number.isFinite(bal) || bal < 0) {
+        throw new Error('remainingCredits must be >= 0');
+      }
+      nextBal = round2(bal);
+      nextAt = nowMs;
+    }
+
+    this.#buddyCredits = {
+      anchoredBalance: nextBal,
+      anchoredAtMs: nextAt,
+      monthlyCap: nextCap,
+      refreshDay: nextDay,
+      autoResetOnRefresh: nextAuto,
+    };
+    this.#persist();
+    return this.#buddyCredits;
+  }
+
+  #computeRefreshCycle(refreshDay, nowMs) {
+    const d = new Date(nowMs);
+    const y = d.getFullYear();
+    const m = d.getMonth();
+    const thisMonthRefresh = new Date(y, m, refreshDay, 0, 0, 0, 0).getTime();
+    let lastRefreshMs;
+    let nextRefreshMs;
+    if (nowMs >= thisMonthRefresh) {
+      lastRefreshMs = thisMonthRefresh;
+      nextRefreshMs = new Date(y, m + 1, refreshDay, 0, 0, 0, 0).getTime();
+    } else {
+      lastRefreshMs = new Date(y, m - 1, refreshDay, 0, 0, 0, 0).getTime();
+      nextRefreshMs = thisMonthRefresh;
+    }
+    const daysUntilRefresh = Math.max(0, Math.ceil((nextRefreshMs - nowMs) / DAY_MS));
+    return { lastRefreshMs, nextRefreshMs, daysUntilRefresh };
+  }
+
+  computeBuddyStatus(buddyCalls, nowMs = Date.now()) {
+    const todayStart = localStartOfTodayMs(nowMs);
+    const d7Start = nowMs - WINDOW_WEEKLY_MS;
+    const d30Start = nowMs - 30 * DAY_MS;
+
+    const monthlyCap = this.#buddyCredits?.monthlyCap || 4000;
+    const refreshDay = this.#buddyCredits?.refreshDay || 4;
+    const autoResetOnRefresh = this.#buddyCredits?.autoResetOnRefresh !== false;
+    const { lastRefreshMs, nextRefreshMs, daysUntilRefresh } = this.#computeRefreshCycle(refreshDay, nowMs);
+
+    const hasAnchor =
+      this.#buddyCredits !== null &&
+      this.#buddyCredits.anchoredBalance !== null &&
+      this.#buddyCredits.anchoredAtMs !== null;
+
+    let effectiveAnchorBal = null;
+    let effectiveAnchorMs = null;
+    let resetApplied = false;
+
+    if (hasAnchor) {
+      if (autoResetOnRefresh && this.#buddyCredits.anchoredAtMs < lastRefreshMs) {
+        effectiveAnchorBal = monthlyCap;
+        effectiveAnchorMs = lastRefreshMs;
+        resetApplied = true;
+      } else {
+        effectiveAnchorBal = this.#buddyCredits.anchoredBalance;
+        effectiveAnchorMs = this.#buddyCredits.anchoredAtMs;
+      }
+    }
+
+    let spentToday = 0;
+    let spent7d = 0;
+    let spent30d = 0;
+    let spentAll = 0;
+    let spentSinceCycle = 0;
+    let spentSinceAnchor = 0;
+
+    for (const c of buddyCalls) {
+      const cr = Number(c.credits) || 0;
+      if (cr <= 0) continue;
+      spentAll += cr;
+      if (c.timestampMs >= d30Start) spent30d += cr;
+      if (c.timestampMs >= d7Start) spent7d += cr;
+      if (c.timestampMs >= todayStart) spentToday += cr;
+      if (c.timestampMs >= lastRefreshMs) spentSinceCycle += cr;
+      if (effectiveAnchorMs !== null && c.timestampMs > effectiveAnchorMs) {
+        spentSinceAnchor += cr;
+      }
+    }
+
+    const remainingCredits =
+      effectiveAnchorBal !== null
+        ? round2(Math.max(0, effectiveAnchorBal - spentSinceAnchor))
+        : round2(Math.max(0, monthlyCap - spentSinceCycle));
+
+    const ringFillPct = Math.round(Math.max(0, Math.min(100, (remainingCredits / monthlyCap) * 100)));
+
+    const avgDailyBurn7d = round2(spent7d / 7);
+    const estDaysLeft =
+      avgDailyBurn7d > 0.01 ? Math.floor(remainingCredits / avgDailyBurn7d) : null;
+
+    return {
+      hasData: buddyCalls.length > 0,
+      anchored: hasAnchor,
+      resetApplied,
+      anchoredBalance: effectiveAnchorBal,
+      anchoredAtMs: effectiveAnchorMs,
+      monthlyCap,
+      refreshDay,
+      autoResetOnRefresh,
+      lastRefreshMs,
+      nextRefreshMs,
+      daysUntilRefresh,
+      spentSinceAnchor: round2(spentSinceAnchor),
+      spentSinceCycle: round2(spentSinceCycle),
+      remainingCredits,
+      ringFillPct,
+      spentToday: round2(spentToday),
+      spent7d: round2(spent7d),
+      spent30d: round2(spent30d),
+      spentAll: round2(spentAll),
+      avgDailyBurn7d,
+      estDaysLeft,
+    };
+  }
+
   #buildDeltaPairs(samplesList, sortedPoolCalls, is5h) {
     const pairs = [];
     for (let i = 1; i < samplesList.length; i++) {
       const prev = samplesList[i - 1];
       const curr = samplesList[i];
       if (is5h) {
-        if (!prev.blockStartMs || prev.blockStartMs !== curr.blockStartMs) continue;
+        const sameBlock = prev.blockStartMs !== null && prev.blockStartMs === curr.blockStartMs;
+        const idleToBlock =
+          prev.blockStartMs === null &&
+          prev.nativeRemainingPct === 100 &&
+          curr.blockStartMs !== null &&
+          prev.timestampMs <= curr.blockStartMs;
+        if (!sameBlock && !idleToBlock) continue;
       } else {
         if (curr.timestampMs - prev.timestampMs > WINDOW_WEEKLY_MS) continue;
       }
@@ -447,7 +651,6 @@ export class QuotaEstimator {
       const samplesList = this.#samples[def.key] || [];
       const is5h = def.window === '5h';
 
-      // 1. P90 + 429 Baseline
       let autoSeedLimitUsd = def.minFloor;
       let seedSource = 'default_floor';
       let p90BaselineUsd = 0;
@@ -484,7 +687,6 @@ export class QuotaEstimator {
       const isCustomLimit = Number.isFinite(customVal) && customVal > 0;
       const limitUsd = isCustomLimit ? customVal : autoSeedLimitUsd;
 
-      // 2. Active Window Calls
       let activeStartMs = nowMs - def.windowMs;
       let blockStartMs = null;
       let blockResetMs = null;
@@ -511,7 +713,6 @@ export class QuotaEstimator {
       }
       const usedUsdRounded = round2(usedUsd);
 
-      // 3. Multi-point Ridge Regression / Single-Sample Anchor / Limit Ratio
       const pairs = this.#buildDeltaPairs(samplesList, poolCalls, is5h);
       const fittedWeights = pairs.length >= 1 ? solvePriorRidge3x3(pairs, def.priorRates) : null;
       const lastSample = samplesList.length > 0 ? samplesList[samplesList.length - 1] : null;
@@ -548,7 +749,6 @@ export class QuotaEstimator {
 
       rawRemainingPct = round1(Math.max(0, Math.min(100, rawRemainingPct)));
 
-      // 4. Trailing 60m Burn Rate + ETA
       const burnLookbackStart = Math.max(activeStartMs, nowMs - BURN_LOOKBACK_MS);
       const burnCalls = activeCalls.filter((c) => c.timestampMs >= burnLookbackStart && c.timestampMs <= nowMs);
       let burnUsd = 0;
@@ -610,6 +810,7 @@ export class QuotaEstimator {
         nextRecoverMs,
         observedHit5hUsd: is5h ? observedHit5hUsd[def.pool] : null,
         sampleCount: samplesList.length,
+        samples: samplesList,
         fittedPairsCount: pairs.length,
         fittedWeights,
         burnUsdPerHr,
@@ -620,16 +821,24 @@ export class QuotaEstimator {
       };
     }
 
-    // Dual-layer cap: 5h ring cannot exceed weekly ring
+    // Dual-layer cap: only cap 5h if weekly is exhausted OR weekly remaining $ capacity < 5h remaining $ capacity
     for (const [k5h, kWk] of [
       ['gemini_5h', 'gemini_weekly'],
       ['claude_gpt_5h', 'claude_gpt_weekly'],
     ]) {
       const r5 = out[k5h];
       const rW = out[kWk];
-      if (r5 && rW && rW.remainingPct < r5.rawRemainingPct) {
-        r5.remainingPct = rW.remainingPct;
+      if (!r5 || !rW) continue;
+      if (rW.remainingPct <= 0) {
+        r5.remainingPct = 0;
         r5.isWeeklyCapped = true;
+      } else {
+        const weeklyRemUsd = (rW.remainingPct / 100) * rW.limitUsd;
+        const fiveHourRemUsd = (r5.rawRemainingPct / 100) * r5.limitUsd;
+        if (weeklyRemUsd < fiveHourRemUsd) {
+          r5.remainingPct = round1(Math.max(0, Math.min(r5.rawRemainingPct, (weeklyRemUsd / r5.limitUsd) * 100)));
+          r5.isWeeklyCapped = true;
+        }
       }
     }
 

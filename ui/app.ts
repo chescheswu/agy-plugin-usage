@@ -7,6 +7,13 @@ import {
 
 type RingKey = 'gemini_5h' | 'gemini_weekly' | 'claude_gpt_5h' | 'claude_gpt_weekly';
 
+interface QuotaSample {
+  id: string;
+  timestampMs: number;
+  nativeRemainingPct: number;
+  blockStartMs: number | null;
+}
+
 interface QuotaRing {
   key: RingKey;
   pool: 'gemini' | 'claude_gpt';
@@ -29,6 +36,7 @@ interface QuotaRing {
   nextRecoverMs: number | null;
   observedHit5hUsd: number | null;
   sampleCount: number;
+  samples: QuotaSample[];
   fittedPairsCount: number;
   fittedWeights: [number, number, number] | null;
   burnUsdPerHr: number;
@@ -38,10 +46,35 @@ interface QuotaRing {
   etaExhaustMs: number | null;
 }
 
+interface BuddyCreditsStatus {
+  hasData: boolean;
+  anchored: boolean;
+  resetApplied: boolean;
+  anchoredBalance: number | null;
+  anchoredAtMs: number | null;
+  monthlyCap: number;
+  refreshDay: number;
+  autoResetOnRefresh: boolean;
+  lastRefreshMs: number;
+  nextRefreshMs: number;
+  daysUntilRefresh: number;
+  spentSinceAnchor: number;
+  spentSinceCycle: number;
+  remainingCredits: number;
+  ringFillPct: number;
+  spentToday: number;
+  spent7d: number;
+  spent30d: number;
+  spentAll: number;
+  avgDailyBurn7d: number;
+  estDaysLeft: number | null;
+}
+
 interface OverviewData {
   generatedAtMs: number;
   filters: {
     range: string;
+    source: string;
     workspace: string;
     pool: string;
     projectId: string;
@@ -50,6 +83,7 @@ interface OverviewData {
   };
   workspaces: string[];
   quotaRings: Record<RingKey, QuotaRing>;
+  buddyCredits: BuddyCreditsStatus;
   kpi: {
     totalTokens: number;
     totalInput: number;
@@ -64,10 +98,12 @@ interface OverviewData {
     activeConversations: number;
     geminiTokens: number;
     claudeGptTokens: number;
+    buddyTokens: number;
     totalCostUsd: number;
     totalCacheSavedUsd: number;
     geminiCostUsd: number;
     claudeGptCostUsd: number;
+    totalCredits: number;
   };
   chart: {
     granularity: 'hour' | 'day';
@@ -80,11 +116,13 @@ interface OverviewData {
       response: number;
       calls: number;
       costUsd: number;
+      credits: number;
     }>;
   };
   models: Array<{
     model: string;
     pool: string;
+    source: string;
     calls: number;
     uncached: number;
     cached: number;
@@ -93,11 +131,13 @@ interface OverviewData {
     output: number;
     total: number;
     costUsd: number;
+    credits: number;
     cacheHitPct: number;
   }>;
   projects: Array<{
     projectId: string;
     name: string;
+    source: string;
     workspace: string;
     conversationsCount: number;
     subagentCount: number;
@@ -109,14 +149,17 @@ interface OverviewData {
     output: number;
     total: number;
     costUsd: number;
+    credits: number;
     cacheHitPct: number;
     geminiTokens: number;
     claudeGptTokens: number;
+    buddyTokens: number;
     lastActiveMs: number;
   }>;
   conversations: Array<{
     conversationId: string;
     title: string;
+    source: string;
     projectId: string;
     projectName: string;
     workspace: string;
@@ -129,6 +172,7 @@ interface OverviewData {
     output: number;
     total: number;
     costUsd: number;
+    credits: number;
     subagentCount: number;
     subagentTokens: number;
     pools: string[];
@@ -167,6 +211,7 @@ interface ConversationDetail {
     output: number;
     total: number;
     costUsd: number;
+    credits: number;
     latencyMs: number;
   }>;
   totalTurnsCount: number;
@@ -180,9 +225,14 @@ let autoRefreshTimer: number | null = null;
 let expandedConvId: string | null = null;
 const detailCache = new Map<string, ConversationDetail>();
 let hiddenSeries = new Set<string>();
+let expandedModelPools = new Set<string>();
+let showAllProjects = false;
+let selectedCpRing: RingKey = 'gemini_5h';
+let checkpointFeedback = '';
 
 const filters = {
   range: '7d',
+  source: 'all',
   workspace: '',
   pool: 'all',
   projectId: '',
@@ -209,6 +259,22 @@ function fmtUsd(v: number): string {
   if (n === 0) return '$0.00';
   if (n < 0.01) return `$${n.toFixed(4)}`;
   return `$${n.toFixed(2)}`;
+}
+
+function fmtCredits(v: number | null | undefined): string {
+  const n = Number(v) || 0;
+  return `${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} cr`;
+}
+
+function sourceBar(src: string): string {
+  const cls = src === 'codebuddy' ? 'cb' : 'agy';
+  const lbl = src === 'codebuddy' ? 'CodeBuddy' : 'Antigravity';
+  return `<span class="src-bar ${cls}" title="${lbl}" aria-hidden="true"></span>`;
+}
+
+function fmtShortDate(ms: number): string {
+  const d = new Date(ms);
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
 function fmtLatency(ms: number): string {
@@ -254,23 +320,25 @@ function fmtDurationLeft(targetMs: number): string {
   return `${h}h ${m}m left`;
 }
 
-function methodBadgeText(ring: QuotaRing): { text: string; cls: string } {
-  if (ring.isWeeklyCapped) return { text: 'Weekly Cap', cls: 'badge badge-amber' };
+function methodBadgeHtml(ring: QuotaRing): string {
+  if (ring.isWeeklyCapped) {
+    return `<span class="badge badge-amber ring-badge">Weekly Cap</span>`;
+  }
   switch (ring.method) {
     case 'ridge_regression':
-      return { text: `Fitted · ${ring.sampleCount} pts`, cls: 'badge badge-green' };
+      return `<span class="ring-tag-muted">Fitted · ${ring.sampleCount} pts</span>`;
     case 'anchored_single':
-      return { text: 'Anchored · 1 pt', cls: 'badge badge-green' };
+      return `<span class="ring-tag-muted">Anchored · 1 pt</span>`;
     case 'observed_429':
-      return { text: '429 Cap', cls: 'badge badge-amber' };
+      return `<span class="badge badge-amber ring-badge">429 Cap</span>`;
     case 'custom_limit':
-      return { text: 'Custom', cls: 'badge' };
+      return `<span class="ring-tag-muted">Custom</span>`;
     case 'p90_blocks':
-      return { text: 'P90', cls: 'badge' };
+      return `<span class="ring-tag-muted">P90</span>`;
     case 'peak_fallback':
-      return { text: 'Peak', cls: 'badge' };
+      return `<span class="ring-tag-muted">Peak</span>`;
     default:
-      return { text: 'Default', cls: 'badge' };
+      return `<span class="ring-tag-muted">Default</span>`;
   }
 }
 
@@ -280,7 +348,7 @@ function renderRingCard(ring: QuotaRing): string {
   const pct = Math.max(0, Math.min(100, ring.remainingPct));
   const offset = circ * (1 - pct / 100);
   const color = ringColor(pct);
-  const mBadge = methodBadgeText(ring);
+  const mTag = methodBadgeHtml(ring);
 
   let recoverStr = 'Idle · 100% ready';
   if (ring.window === '5h') {
@@ -310,21 +378,23 @@ function renderRingCard(ring: QuotaRing): string {
       : `${fmtUsd(ring.usedUsd)} / ${fmtUsd(ring.limitUsd)} (${ring.callsInWindow} calls)`;
 
   return `
-    <button type="button" class="ring-card" data-open-limits="1" title="点击编辑 ${esc(ring.label)} 上限或录入原生 % 校准点">
-      <svg class="ring-svg" viewBox="0 0 36 36" aria-hidden="true">
-        <circle class="ring-track" cx="18" cy="18" r="${r}" />
-        <circle class="ring-fill" cx="18" cy="18" r="${r}"
-          stroke="${color}"
-          stroke-dasharray="${circ.toFixed(2)}"
-          stroke-dashoffset="${offset.toFixed(2)}" />
-      </svg>
+    <button type="button" class="ring-card" data-open-limits="1" title="Click to edit ${esc(ring.label)} limit or record a calibration checkpoint">
+      <div class="ring-col">
+        <svg class="ring-svg" viewBox="0 0 36 36" aria-hidden="true">
+          <circle class="ring-track" cx="18" cy="18" r="${r}" />
+          <circle class="ring-fill" cx="18" cy="18" r="${r}"
+            stroke="${color}"
+            stroke-dasharray="${circ.toFixed(2)}"
+            stroke-dashoffset="${offset.toFixed(2)}" />
+        </svg>
+        <span class="ring-under-val" style="color:${color}">${Math.round(pct)}%</span>
+      </div>
       <div class="ring-info" style="flex:1">
         <div class="ring-top">
           <div class="ring-title-group">
             <span class="ring-name">${esc(ring.label)}</span>
-            <span class="${mBadge.cls} ring-badge">${esc(mBadge.text)}</span>
+            ${mTag}
           </div>
-          <span class="ring-pct" style="color:${color}">${Math.round(pct)}%</span>
         </div>
         <span class="ring-sub">${esc(subLine)}</span>
         <span class="ring-recover">${esc(recoverStr)}</span>
@@ -334,8 +404,52 @@ function renderRingCard(ring: QuotaRing): string {
   `;
 }
 
+function renderCodeBuddyRingCard(bc: BuddyCreditsStatus | undefined): string {
+  if (!bc) return '';
+  const r = 13.5;
+  const circ = 2 * Math.PI * r;
+  const fillPct = Math.max(0, Math.min(100, bc.ringFillPct));
+  const offset = circ * (1 - fillPct / 100);
+  const color = ringColor(fillPct);
+  const underVal = Math.round(bc.remainingCredits).toLocaleString('en-US');
+  const subLine = `${bc.remainingCredits.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} / ${Math.round(bc.monthlyCap).toLocaleString('en-US')} cr`;
+  const recoverStr = `Resets ${fmtShortDate(bc.nextRefreshMs)} (${bc.daysUntilRefresh}d left)`;
+  const burnStr = `Today -${bc.spentToday.toFixed(2)} · 7d -${bc.spent7d.toFixed(2)} cr`;
+
+  return `
+    <button type="button" class="ring-card" data-open-limits="1" title="Click to configure CodeBuddy credits, monthly cap, and refresh day">
+      <div class="ring-col">
+        <svg class="ring-svg" viewBox="0 0 36 36" aria-hidden="true">
+          <circle class="ring-track" cx="18" cy="18" r="${r}" />
+          <circle class="ring-fill" cx="18" cy="18" r="${r}"
+            stroke="${color}"
+            stroke-dasharray="${circ.toFixed(2)}"
+            stroke-dashoffset="${offset.toFixed(2)}" />
+        </svg>
+        <span class="ring-under-val" style="color:${color}">${esc(underVal)}</span>
+      </div>
+      <div class="ring-info" style="flex:1">
+        <div class="ring-top">
+          <div class="ring-title-group">
+            <span class="ring-name">CodeBuddy</span>
+            <span class="ring-tag-muted">${bc.anchored ? 'Credits' : 'Cycle'}</span>
+          </div>
+        </div>
+        <span class="ring-sub">${esc(subLine)}</span>
+        <span class="ring-recover">${esc(recoverStr)}</span>
+        <span class="ring-burn normal">${esc(burnStr)}</span>
+      </div>
+    </button>
+  `;
+}
+
 function renderLimitsSection(overview: OverviewData): string {
-  const cards = RING_ORDER.map((k) => renderRingCard(overview.quotaRings[k])).join('');
+  const cards =
+    RING_ORDER.map((k) => renderRingCard(overview.quotaRings[k])).join('') +
+    renderCodeBuddyRingCard(overview.buddyCredits);
   const hasFitted = RING_ORDER.some((k) => overview.quotaRings[k].method === 'ridge_regression');
   return `
     <section class="limits-section">
@@ -355,14 +469,14 @@ function renderLimitsSection(overview: OverviewData): string {
 function renderChart(overview: OverviewData): string {
   const buckets = overview.chart.buckets;
   if (!buckets.length) {
-    return `<div class="empty-state">当前筛选范围内无调用记录</div>`;
+    return `<div class="empty-state">No usage records in the selected range</div>`;
   }
 
   const series = [
-    { key: 'cached', label: 'Cached Input', color: 'var(--teal)' },
-    { key: 'uncached', label: 'Uncached Input', color: 'var(--blue)' },
-    { key: 'thinking', label: 'Thinking', color: 'var(--violet)' },
-    { key: 'response', label: 'Response', color: 'var(--green)' },
+    { key: 'cached', label: 'Cached Input', color: 'var(--chart-cached)' },
+    { key: 'uncached', label: 'Uncached Input', color: 'var(--chart-uncached)' },
+    { key: 'thinking', label: 'Thinking', color: 'var(--chart-thinking)' },
+    { key: 'response', label: 'Response', color: 'var(--chart-response)' },
   ];
 
   const activeSeries = series.filter((s) => !hiddenSeries.has(s.key));
@@ -371,53 +485,48 @@ function renderChart(overview: OverviewData): string {
   );
   const maxVal = Math.max(1, ...totals);
 
-  const W = 680;
-  const H = 200;
-  const padL = 46;
-  const padR = 12;
-  const padT = 10;
-  const padB = 26;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-  const barStep = plotW / buckets.length;
-  const barW = Math.max(4, Math.min(28, barStep * 0.64));
+  const W = 1000;
+  const H = 180;
+  const barStep = W / buckets.length;
+  const barW = Math.max(4, Math.min(36, barStep * 0.62));
 
   const gridLines = [0, 0.25, 0.5, 0.75, 1]
     .map((f) => {
-      const y = padT + plotH * (1 - f);
-      const val = Math.round(maxVal * f);
-      return `
-        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--brd-2)" stroke-width="1" />
-        <text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--txt-3)" font-size="10">${fmtCompact(val)}</text>
-      `;
+      const y = H * (1 - f);
+      return `<line x1="0" y1="${y.toFixed(1)}" x2="${W}" y2="${y.toFixed(1)}" stroke="var(--brd-2)" stroke-width="1" vector-effect="non-scaling-stroke" />`;
     })
     .join('');
 
+  const yTicks = [1, 0.75, 0.5, 0.25, 0]
+    .map((f) => `<span>${fmtCompact(Math.round(maxVal * f))}</span>`)
+    .join('');
+
   const labelEvery = Math.max(1, Math.ceil(buckets.length / 8));
+  const xLabels: string[] = [];
+
   const bars = buckets
     .map((b, i) => {
-      const x = padL + i * barStep + (barStep - barW) / 2;
-      let yBottom = padT + plotH;
+      const x = i * barStep + (barStep - barW) / 2;
+      let yBottom = H;
       const segs = activeSeries
         .map((s) => {
           const val = b[s.key as keyof typeof b] as number;
           if (val <= 0) return '';
-          const h = (val / maxVal) * plotH;
+          const h = (val / maxVal) * H;
           yBottom -= h;
           return `<rect x="${x.toFixed(1)}" y="${yBottom.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${s.color}" rx="1.5" />`;
         })
         .join('');
 
-      const xLabel =
-        i % labelEvery === 0 || i === buckets.length - 1
-          ? `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="var(--txt-3)" font-size="10">${esc(b.label)}</text>`
-          : '';
+      if (i % labelEvery === 0 || i === buckets.length - 1) {
+        const leftPct = ((i + 0.5) / buckets.length) * 100;
+        xLabels.push(`<span class="chart-x-label" style="left:${leftPct.toFixed(2)}%">${esc(b.label)}</span>`);
+      }
 
       return `
         <g class="bar-col" data-bucket-idx="${i}">
-          <rect x="${(padL + i * barStep).toFixed(1)}" y="${padT}" width="${barStep.toFixed(1)}" height="${plotH}" fill="transparent" />
+          <rect x="${(i * barStep).toFixed(1)}" y="0" width="${barStep.toFixed(1)}" height="${H}" fill="transparent" />
           ${segs}
-          ${xLabel}
         </g>
       `;
     })
@@ -436,10 +545,14 @@ function renderChart(overview: OverviewData): string {
   return `
     <div class="legend-row">${legend}</div>
     <div class="chart-wrap">
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        ${gridLines}
-        ${bars}
-      </svg>
+      <div class="chart-y-axis">${yTicks}</div>
+      <div class="chart-plot" id="chart-plot">
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+          ${gridLines}
+          ${bars}
+        </svg>
+      </div>
+      <div class="chart-x-axis">${xLabels.join('')}</div>
       <div class="chart-tooltip" id="chart-tooltip"></div>
     </div>
   `;
@@ -448,74 +561,109 @@ function renderChart(overview: OverviewData): string {
 function renderModels(overview: OverviewData): string {
   const geminiModels = overview.models.filter((m) => m.pool === 'gemini');
   const claudeModels = overview.models.filter((m) => m.pool === 'claude_gpt');
-  const otherModels = overview.models.filter((m) => m.pool !== 'gemini' && m.pool !== 'claude_gpt');
+  const buddyModels = overview.models.filter((m) => m.pool === 'codebuddy');
   const maxTotal = Math.max(1, ...overview.models.map((m) => m.total));
 
-  const renderGroup = (title: string, list: OverviewData['models'], color: string) => {
+  const renderGroup = (
+    poolKey: string,
+    title: string,
+    list: OverviewData['models'],
+    color: string,
+    isBuddy = false
+  ) => {
     const groupTotal = list.reduce((a, m) => a + m.total, 0);
     const groupCost = list.reduce((a, m) => a + m.costUsd, 0);
-    if (list.length === 0) {
-      return `
-        <div class="pool-section">
-          <div class="pool-heading"><span>${esc(title)}</span><span class="num">0</span></div>
-          <div class="ws-tag" style="padding:4px 0 8px;">当前范围无调用</div>
-        </div>
-      `;
-    }
+    const groupCr = list.reduce((a, m) => a + m.credits, 0);
+    const isExpanded = expandedModelPools.has(poolKey);
+    const rightSummary =
+      list.length === 0
+        ? '0'
+        : isBuddy
+          ? `${fmtCompact(groupTotal)} · ${fmtCredits(groupCr)}`
+          : `${fmtCompact(groupTotal)} · ${fmtUsd(groupCost)}`;
+
+    const bodyHtml = !isExpanded
+      ? ''
+      : list.length === 0
+        ? `<div class="ws-tag" style="padding:2px 0 10px;">No calls in selected range</div>`
+        : list
+            .map((m) => {
+              const pct = Math.max(3, Math.round((m.total / maxTotal) * 100));
+              const valStr = m.pool === 'codebuddy' ? fmtCredits(m.credits) : fmtUsd(m.costUsd);
+              return `
+                <div class="model-row">
+                  <div class="model-top">
+                    <span class="model-name">${esc(m.model)}</span>
+                    <span class="model-total">${m.total > 0 ? `${fmtCompact(m.total)} · ` : ''}${valStr}</span>
+                  </div>
+                  <div class="model-bar-bg">
+                    <div class="model-bar-fill" style="width:${pct}%;background:${color}"></div>
+                  </div>
+                  <div class="model-meta">
+                    <span>${m.calls} calls</span>
+                    ${m.thinking > 0 ? `<span>Think ${fmtCompact(m.thinking)}</span>` : ''}
+                    ${m.uncached + m.cached > 0 ? `<span>Cache ${m.cacheHitPct}%</span>` : ''}
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
     return `
       <div class="pool-section">
-        <div class="pool-heading"><span>${esc(title)}</span><span class="num">${fmtCompact(groupTotal)} · ${fmtUsd(groupCost)}</span></div>
-        ${list
-          .map((m) => {
-            const pct = Math.max(3, Math.round((m.total / maxTotal) * 100));
-            return `
-              <div class="model-row">
-                <div class="model-top">
-                  <span class="model-name">${esc(m.model)}</span>
-                  <span class="model-total">${fmtCompact(m.total)} · ${fmtUsd(m.costUsd)}</span>
-                </div>
-                <div class="model-bar-bg">
-                  <div class="model-bar-fill" style="width:${pct}%;background:${color}"></div>
-                </div>
-                <div class="model-meta">
-                  <span>${m.calls} calls</span>
-                  <span>Think ${fmtCompact(m.thinking)}</span>
-                  <span>Cache ${m.cacheHitPct}%</span>
-                </div>
-              </div>
-            `;
-          })
-          .join('')}
+        <button type="button" class="pool-toggle" data-pool-toggle="${poolKey}">
+          <span class="pool-toggle-left">
+            <span>${isExpanded ? '▾' : '▸'}</span>
+            <span class="pool-dot" style="background:${color}"></span>
+            <span>${esc(title)}</span>
+            <span class="badge">${list.length}</span>
+          </span>
+          <span class="num">${rightSummary}</span>
+        </button>
+        ${bodyHtml}
       </div>
     `;
   };
 
   return (
-    renderGroup('Gemini', geminiModels, 'var(--green)') +
-    renderGroup('Claude and GPT models', claudeModels, 'var(--violet)') +
-    (otherModels.length ? renderGroup('Other', otherModels, 'var(--txt-3)') : '')
+    renderGroup('gemini', 'Gemini', geminiModels, 'var(--green)') +
+    renderGroup('claude_gpt', 'Claude and GPT models', claudeModels, 'var(--violet)') +
+    (buddyModels.length ? renderGroup('codebuddy', 'CodeBuddy', buddyModels, 'var(--teal)', true) : '')
   );
 }
 
 function renderProjectsSection(overview: OverviewData): string {
   const maxTotal = Math.max(1, ...overview.projects.map((p) => p.total));
-  const rows = overview.projects.length
-    ? overview.projects
+  const limit = 8;
+  let visibleProjects = showAllProjects ? overview.projects : overview.projects.slice(0, limit);
+  if (!showAllProjects && filters.projectId && !visibleProjects.some((p) => p.projectId === filters.projectId)) {
+    const sel = overview.projects.find((p) => p.projectId === filters.projectId);
+    if (sel) visibleProjects = [...visibleProjects, sel];
+  }
+
+  const rows = visibleProjects.length
+    ? visibleProjects
         .map((p) => {
           const isSel = filters.projectId === p.projectId;
           const barW = Math.max(4, Math.round((p.total / maxTotal) * 100));
           const gemShare = p.total > 0 ? Math.round((p.geminiTokens / p.total) * 100) : 100;
+          const valCell = p.source === 'antigravity' ? fmtUsd(p.costUsd) : fmtCredits(p.credits);
           return `
-            <tr class="proj-row ${isSel ? 'selected' : ''}" data-project-id="${esc(p.projectId)}" title="点击筛选该项目下的会话">
+            <tr class="proj-row ${isSel ? 'selected' : ''}" data-project-id="${esc(p.projectId)}" title="Click to filter conversations by this project">
               <td>
-                <div class="conv-title-wrap">
-                  <span class="conv-title">${esc(p.name)}</span>
-                  ${p.subagentCount > 0 ? `<span class="badge">+${p.subagentCount} subagents</span>` : ''}
-                </div>
-                <div class="ws-tag">${esc(p.workspace)}</div>
-                <div class="proj-bar-bg" style="width:${barW}%">
-                  <div class="split-seg-gemini" style="width:${gemShare}%"></div>
-                  <div class="split-seg-claude" style="width:${100 - gemShare}%"></div>
+                <div class="src-cell">
+                  ${sourceBar(p.source)}
+                  <div style="min-width:0;flex:1">
+                    <div class="conv-title-wrap">
+                      <span class="conv-title">${esc(p.name)}</span>
+                      ${p.subagentCount > 0 ? `<span class="badge">+${p.subagentCount} subagents</span>` : ''}
+                    </div>
+                    <div class="ws-tag">${esc(p.workspace)}</div>
+                    <div class="proj-bar-bg" style="width:${barW}%">
+                      <div class="split-seg-gemini" style="width:${gemShare}%"></div>
+                      <div class="split-seg-claude" style="width:${100 - gemShare}%"></div>
+                    </div>
+                  </div>
                 </div>
               </td>
               <td class="right">${p.conversationsCount}</td>
@@ -523,19 +671,28 @@ function renderProjectsSection(overview: OverviewData): string {
               <td class="right">${fmtCompact(p.uncached + p.cached)} <span class="ws-tag">(${p.cacheHitPct}%)</span></td>
               <td class="right">${fmtCompact(p.output)} <span class="ws-tag">(${fmtCompact(p.thinking)} think)</span></td>
               <td class="right"><strong>${fmtCompact(p.total)}</strong></td>
-              <td class="right">${fmtUsd(p.costUsd)}</td>
+              <td class="right">${valCell}</td>
               <td class="right">${fmtTime(p.lastActiveMs)}</td>
             </tr>`;
         })
         .join('')
-    : `<tr><td colspan="8" class="empty-state">当前范围无项目记录</td></tr>`;
+    : `<tr><td colspan="8" class="empty-state">No projects in selected range</td></tr>`;
+
+  const toggleBtn =
+    overview.projects.length > limit
+      ? `<div class="table-footer">
+          <button type="button" class="btn" id="btn-toggle-projects">
+            ${showAllProjects ? 'Show top 8' : `Show all ${overview.projects.length} projects`}
+          </button>
+        </div>`
+      : '';
 
   return `
     <section class="card">
       <div class="card-header">
         <div class="card-title-group">
           <h2 class="card-title">By Project (${overview.projects.length})</h2>
-          <span class="ws-tag">点击任意项目行可联动筛选下方会话</span>
+          <span class="ws-tag">Click any project row to filter conversations below</span>
         </div>
         ${
           filters.projectId
@@ -555,13 +712,14 @@ function renderProjectsSection(overview: OverviewData): string {
               <th class="right">Input (Cache)</th>
               <th class="right">Output (Think)</th>
               <th class="right">Total</th>
-              <th class="right">Value ($)</th>
+              <th class="right">Value / Credits</th>
               <th class="right">Last Active</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
+      ${toggleBtn}
     </section>
   `;
 }
@@ -598,7 +756,7 @@ function renderConversationDetailHtml(detail: ConversationDetail): string {
         <td class="right">${fmtExact(t.cached)}</td>
         <td class="right">${fmtExact(t.thinking)}</td>
         <td class="right">${fmtExact(t.response)}</td>
-        <td class="right">${fmtUsd(t.costUsd)}</td>
+        <td class="right">${t.credits > 0 ? fmtCredits(t.credits) : fmtUsd(t.costUsd)}</td>
         <td class="right">${fmtLatency(t.latencyMs)}</td>
       </tr>`
     )
@@ -626,7 +784,7 @@ function renderConversationDetailHtml(detail: ConversationDetail): string {
       </div>
       ${
         detail.totalTurnsCount > detail.turns.length
-          ? `<div class="ws-tag">显示最近 ${detail.turns.length} / ${detail.totalTurnsCount} 次调用</div>`
+          ? `<div class="ws-tag">Showing latest ${detail.turns.length} of ${detail.totalTurnsCount} calls</div>`
           : ''
       }
     </div>
@@ -656,13 +814,17 @@ function renderApp() {
           const mainRow = `
             <tr class="conv-row" data-conv-id="${esc(c.conversationId)}">
               <td>
-                <div class="conv-title-wrap">
-                  <span>${isExp ? '▾' : '▸'}</span>
-                  <span class="conv-title">${esc(c.title)}</span>
-                  <span class="badge">${esc(c.projectName)}</span>
-                  ${c.subagentCount > 0 ? `<span class="badge">+${c.subagentCount} subagents</span>` : ''}
+                <div class="src-cell">
+                  ${sourceBar(c.source)}
+                  <div style="min-width:0;flex:1">
+                    <div class="conv-title-wrap">
+                      <span>${isExp ? '▾' : '▸'}</span>
+                      <span class="conv-title">${esc(c.title)}</span>
+                      ${c.subagentCount > 0 ? `<span class="badge">+${c.subagentCount} subagents</span>` : ''}
+                    </div>
+                    <div class="ws-tag">${esc(c.projectName)} · ${esc(c.workspace)}</div>
+                  </div>
                 </div>
-                <div class="ws-tag">${esc(c.workspace)}</div>
               </td>
               <td class="right">${fmtTime(c.lastActiveMs)}</td>
               <td class="right">${c.calls}</td>
@@ -670,50 +832,69 @@ function renderApp() {
               <td class="right">${fmtCompact(c.thinking)}</td>
               <td class="right">${fmtCompact(c.response)}</td>
               <td class="right"><strong>${fmtCompact(c.total)}</strong></td>
-              <td class="right">${fmtUsd(c.costUsd)}</td>
+              <td class="right">${c.source === 'antigravity' ? fmtUsd(c.costUsd) : fmtCredits(c.credits)}</td>
             </tr>`;
           const detailRow = isExp
             ? `<tr class="detail-row"><td colspan="8">${
-                detail ? renderConversationDetailHtml(detail) : '<div class="ws-tag">加载逐轮调用明细中…</div>'
+                detail ? renderConversationDetailHtml(detail) : '<div class="ws-tag">Loading per-turn call details…</div>'
               }</td></tr>`
             : '';
           return mainRow + detailRow;
         })
         .join('')
-    : `<tr><td colspan="8" class="empty-state">无匹配的会话记录</td></tr>`;
+    : `<tr><td colspan="8" class="empty-state">No matching conversations</td></tr>`;
 
   const limitEditRows = RING_ORDER.map((key) => {
     const ring = ov.quotaRings[key];
     const wInfo = ring.fittedWeights
-      ? ` · 已拟合权重 [${ring.fittedWeights.join(', ')}]%/1M`
+      ? ` · Fitted [${ring.fittedWeights.join(', ')}]%/1M`
       : '';
     return `
       <div class="limit-edit-row">
         <div>
           <div style="font-weight:600;font-size:12.5px;">${esc(ring.label)}</div>
-          <div class="field-hint">当前已用 ${fmtUsd(ring.usedUsd)} · P90建议 $${ring.autoSeedLimitUsd}${esc(wInfo)}</div>
-          ${ring.observedHit5hUsd ? `<div class="field-hint">历史 429 峰值 $${ring.observedHit5hUsd}</div>` : ''}
+          <div class="field-hint">Used ${fmtUsd(ring.usedUsd)} · P90 $${ring.autoSeedLimitUsd}${esc(wInfo)}</div>
+          ${ring.observedHit5hUsd ? `<div class="field-hint">Observed 429 peak $${ring.observedHit5hUsd}</div>` : ''}
         </div>
         <div class="field">
           <label for="lim-${key}">Limit ($)</label>
           <input class="input num" id="lim-${key}" type="number" min="1" step="0.5" value="${ring.limitUsd}" required />
         </div>
         <div class="field">
-          <label for="fit-${key}">快速单点反推 (%)</label>
+          <label for="fit-${key}">Quick Solve (%)</label>
           <input class="input num" id="fit-${key}" data-fit-key="${key}" type="number" min="0" max="99.9" step="0.1"
-            placeholder="${ring.usedUsd > 0 ? '如 82' : '无消耗'}" ${ring.usedUsd <= 0 ? 'disabled' : ''} />
+            placeholder="${ring.usedUsd > 0 ? 'e.g. 82' : 'Idle'}" ${ring.usedUsd <= 0 ? 'disabled' : ''} />
         </div>
       </div>
     `;
   }).join('');
 
   const totalSamples = RING_ORDER.reduce((a, k) => a + ov.quotaRings[k].sampleCount, 0);
+  const selRingSamples = ov.quotaRings[selectedCpRing]?.samples || [];
+  const sampleChipsHtml = selRingSamples.length
+    ? `<div class="sample-list">${selRingSamples
+        .slice(-5)
+        .map((s) => `<span class="sample-chip">${fmtTime(s.timestampMs)} → ${Math.round(s.nativeRemainingPct)}%</span>`)
+        .join('')}</div>`
+    : `<div class="field-hint">No checkpoints recorded for this window yet.</div>`;
 
   root.innerHTML = `
     <div class="app-shell">
       <header class="header-bar">
         <div class="header-left">
           <h1 class="page-title">Usage</h1>
+          <div class="segmented" aria-label="Source Filter">
+            ${[
+              ['all', 'All'],
+              ['antigravity', 'AGY'],
+              ['codebuddy', 'CodeBuddy'],
+            ]
+              .map(
+                ([val, lbl]) =>
+                  `<button type="button" class="seg-btn ${filters.source === val ? 'active' : ''}" data-source="${val}">${lbl}</button>`
+              )
+              .join('')}
+          </div>
           <span class="sync-meta num">Synced ${fmtTime(ov.generatedAtMs)}</span>
         </div>
         <div class="header-actions">
@@ -724,8 +905,8 @@ function renderApp() {
 
       ${renderLimitsSection(ov)}
 
-      <section class="kpi-grid">
-        <div class="card">
+      <section class="stats-strip">
+        <div class="stat-cell">
           <div class="kpi-label">
             <span>Total Tokens</span>
             <span class="badge">${esc(filters.range)}</span>
@@ -742,7 +923,7 @@ function renderApp() {
           </div>
         </div>
 
-        <div class="card">
+        <div class="stat-cell">
           <div class="kpi-label">
             <span>Est. API Value</span>
             <span class="badge badge-green">Saved ${fmtUsd(k.totalCacheSavedUsd)}</span>
@@ -755,7 +936,7 @@ function renderApp() {
           </div>
         </div>
 
-        <div class="card">
+        <div class="stat-cell">
           <div class="kpi-label">
             <span>Input Tokens</span>
             <span class="badge badge-green">Cache ${k.cacheHitPct}%</span>
@@ -768,7 +949,7 @@ function renderApp() {
           </div>
         </div>
 
-        <div class="card">
+        <div class="stat-cell">
           <div class="kpi-label">
             <span>Output Tokens</span>
           </div>
@@ -780,7 +961,7 @@ function renderApp() {
           </div>
         </div>
 
-        <div class="card">
+        <div class="stat-cell">
           <div class="kpi-label">
             <span>LLM Calls</span>
             <span class="badge">${k.activeConversations} convs</span>
@@ -810,11 +991,16 @@ function renderApp() {
           ${renderChart(ov)}
         </div>
 
-        <div class="card">
+        <div class="card models-card">
           <div class="card-header">
             <h2 class="card-title">Models by Quota Pool</h2>
+            <button type="button" class="btn" id="btn-toggle-all-pools" style="padding:3px 8px;font-size:11px;">
+              ${expandedModelPools.size > 0 ? 'Collapse All' : 'Expand All'}
+            </button>
           </div>
-          ${renderModels(ov)}
+          <div class="models-scroll">
+            ${renderModels(ov)}
+          </div>
         </div>
       </section>
 
@@ -831,6 +1017,7 @@ function renderApp() {
               <option value="all" ${filters.pool === 'all' ? 'selected' : ''}>All Pools</option>
               <option value="gemini" ${filters.pool === 'gemini' ? 'selected' : ''}>Gemini</option>
               <option value="claude_gpt" ${filters.pool === 'claude_gpt' ? 'selected' : ''}>Claude and GPT models</option>
+              <option value="codebuddy" ${filters.pool === 'codebuddy' ? 'selected' : ''}>CodeBuddy</option>
             </select>
             <select class="select" id="sel-sort" aria-label="Sort By">
               <option value="tokens" ${filters.sortBy === 'tokens' ? 'selected' : ''}>Sort: Total Tokens</option>
@@ -852,7 +1039,7 @@ function renderApp() {
                 <th class="right">Thinking</th>
                 <th class="right">Response</th>
                 <th class="right">Total</th>
-                <th class="right">Value ($)</th>
+                <th class="right">Value / Credits</th>
               </tr>
             </thead>
             <tbody>${convRows}</tbody>
@@ -861,7 +1048,7 @@ function renderApp() {
       </section>
 
       <div class="footnote">
-        * Est. API Value 按公开 API 参考价估算；Estimated Usage Limit 基于 5h / 7d 滚动算力价值 ($) 自动估算（点击圆环可调整上限或输入原生 % 自动反推）。
+        * Est. API Value is estimated from public API rates; Estimated Usage Limit uses 5h fixed blocks, P90 baseline, Ridge regression checkpoints, and CodeBuddy monthly credit cycles.
       </div>
     </div>
 
@@ -874,30 +1061,61 @@ function renderApp() {
         <div class="dialog-body">
           <div class="checkpoint-box">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong style="font-size:12px;">多点样本拟合 (Ridge Regression · 已存 ${totalSamples} 点)</strong>
+              <strong style="font-size:12px;">Multi-Point Calibration (Ridge Regression · ${totalSamples} pts)</strong>
               ${
                 totalSamples > 0
-                  ? `<button type="button" class="btn" id="btn-clear-samples" style="padding:3px 8px;font-size:11px;">清除样本</button>`
+                  ? `<button type="button" class="btn" id="btn-clear-samples" style="padding:3px 8px;font-size:11px;">Clear Samples</button>`
                   : ''
               }
             </div>
-            <div class="field-hint">在不同时间点录入 2–3 次原生面板剩余 %，系统将自动回归拟合 Uncached / Cached / Output 真实权重并跨重置周期生效。</div>
+            <div class="field-hint">Record native remaining % checkpoints over time to fit Uncached / Cached / Output weights automatically across resets.</div>
             <div class="checkpoint-row">
               <select class="select" id="cp-ring">
-                ${RING_ORDER.map((k) => `<option value="${k}">${esc(ov.quotaRings[k].label)}</option>`).join('')}
+                ${RING_ORDER.map(
+                  (k) => `<option value="${k}" ${selectedCpRing === k ? 'selected' : ''}>${esc(ov.quotaRings[k].label)}</option>`
+                ).join('')}
               </select>
-              <input class="input num" id="cp-pct" type="number" min="0" max="100" step="0.1" placeholder="原生剩余 % (如 76)" style="width:155px;" />
-              <button type="button" class="btn btn-primary" id="btn-record-sample">记录样本点</button>
+              <input class="input num" id="cp-pct" type="number" min="0" max="100" step="1" placeholder="Remaining % (e.g. 89)" style="width:165px;" />
+              <button type="button" class="btn btn-primary" id="btn-record-sample">Record Point</button>
             </div>
+            ${checkpointFeedback ? `<div class="cp-msg">${esc(checkpointFeedback)}</div>` : ''}
+            ${sampleChipsHtml}
           </div>
-          <div class="field-hint">或直接修改各窗口的算力上限 ($)：</div>
+
+          <div class="checkpoint-box">
+            <strong style="font-size:12px;">CodeBuddy Credits &amp; Monthly Refresh</strong>
+            <div class="checkpoint-row">
+              <div class="field">
+                <label for="bc-rem">Remaining Credits</label>
+                <input class="input num" id="bc-rem" type="number" min="0" step="0.01" style="width:130px;"
+                  value="${ov.buddyCredits?.remainingCredits ?? ''}" placeholder="e.g. 5009.21" />
+              </div>
+              <div class="field">
+                <label for="bc-cap">Monthly Cap</label>
+                <input class="input num" id="bc-cap" type="number" min="1" step="1" style="width:110px;"
+                  value="${ov.buddyCredits?.monthlyCap ?? 4000}" />
+              </div>
+              <div class="field">
+                <label for="bc-day">Refresh Day (1-28)</label>
+                <input class="input num" id="bc-day" type="number" min="1" max="28" step="1" style="width:105px;"
+                  value="${ov.buddyCredits?.refreshDay ?? 4}" />
+              </div>
+              <button type="button" class="btn btn-primary" id="btn-save-buddy" style="align-self:end;">Save CodeBuddy</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--txt-2);cursor:pointer;">
+              <input type="checkbox" id="bc-auto" ${ov.buddyCredits?.autoResetOnRefresh !== false ? 'checked' : ''} />
+              Auto-reset remaining credits to Monthly Cap on refresh day
+            </label>
+          </div>
+
+          <div class="field-hint">Or edit AGY compute-$ limits directly:</div>
           ${limitEditRows}
         </div>
         <div class="dialog-foot">
-          <button type="button" class="btn" id="limits-reset">恢复 P90 自动默认</button>
+          <button type="button" class="btn" id="limits-reset">Reset to P90 Defaults</button>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="btn" id="limits-cancel">取消</button>
-            <button type="submit" class="btn btn-primary">保存上限</button>
+            <button type="button" class="btn" id="limits-cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Limits</button>
           </div>
         </div>
       </form>
@@ -963,16 +1181,31 @@ function bindEvents() {
     await fetchOverview();
   });
 
+  document.getElementById('cp-ring')?.addEventListener('change', (e) => {
+    selectedCpRing = (e.target as HTMLSelectElement).value as RingKey;
+    checkpointFeedback = '';
+    renderApp();
+    (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
+  });
+
   document.getElementById('btn-record-sample')?.addEventListener('click', async () => {
-    const ringKey = (document.getElementById('cp-ring') as HTMLSelectElement)?.value;
-    const pctVal = Number((document.getElementById('cp-pct') as HTMLInputElement)?.value);
-    if (!ringKey || !Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) return;
+    const ringKey = (document.getElementById('cp-ring') as HTMLSelectElement)?.value as RingKey;
+    const rawStr = (document.getElementById('cp-pct') as HTMLInputElement)?.value;
+    const pctVal = Number(rawStr);
+    if (!ringKey || rawStr === '' || !Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
+      checkpointFeedback = 'Please enter a number between 0 and 100.';
+      renderApp();
+      (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
+      return;
+    }
+    selectedCpRing = ringKey;
     await app.callServerTool({
       name: 'record_quota_sample',
-      arguments: { ringKey, nativeRemainingPct: pctVal },
+      arguments: { ringKey, nativeRemainingPct: Math.round(pctVal) },
     });
-    dlg?.close();
+    checkpointFeedback = `Recorded ${currentOverview?.quotaRings[ringKey]?.label || ringKey} = ${Math.round(pctVal)}%`;
     await fetchOverview();
+    (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
   });
 
   document.getElementById('btn-clear-samples')?.addEventListener('click', async () => {
@@ -980,8 +1213,55 @@ function bindEvents() {
       name: 'clear_quota_samples',
       arguments: { ringKey: 'all' },
     });
+    checkpointFeedback = 'Cleared all checkpoints.';
+    await fetchOverview();
+    (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
+  });
+
+  document.getElementById('btn-save-buddy')?.addEventListener('click', async () => {
+    const remStr = (document.getElementById('bc-rem') as HTMLInputElement)?.value;
+    const capStr = (document.getElementById('bc-cap') as HTMLInputElement)?.value;
+    const dayStr = (document.getElementById('bc-day') as HTMLInputElement)?.value;
+    const autoResetOnRefresh = Boolean((document.getElementById('bc-auto') as HTMLInputElement)?.checked);
+
+    const remainingCredits = remStr !== '' && Number.isFinite(Number(remStr)) ? Number(remStr) : null;
+    const monthlyCap = capStr !== '' && Number(capStr) > 0 ? Number(capStr) : null;
+    const refreshDay = dayStr !== '' && Number(dayStr) >= 1 && Number(dayStr) <= 28 ? Number(dayStr) : null;
+
+    await app.callServerTool({
+      name: 'save_buddy_credits',
+      arguments: { remainingCredits, monthlyCap, refreshDay, autoResetOnRefresh },
+    });
     dlg?.close();
     await fetchOverview();
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-source]').forEach((el) => {
+    el.addEventListener('click', () => {
+      filters.source = el.dataset.source || 'all';
+      filters.projectId = '';
+      filters.workspace = '';
+      void fetchOverview();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-pool-toggle]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const k = el.dataset.poolToggle;
+      if (!k) return;
+      if (expandedModelPools.has(k)) expandedModelPools.delete(k);
+      else expandedModelPools.add(k);
+      renderApp();
+    });
+  });
+
+  document.getElementById('btn-toggle-all-pools')?.addEventListener('click', () => {
+    if (expandedModelPools.size > 0) {
+      expandedModelPools.clear();
+    } else {
+      expandedModelPools = new Set(['gemini', 'claude_gpt', 'codebuddy']);
+    }
+    renderApp();
   });
 
   document.querySelectorAll<HTMLElement>('[data-range]').forEach((el) => {
@@ -1003,9 +1283,13 @@ function bindEvents() {
 
   const tt = document.getElementById('chart-tooltip');
   const wrap = document.querySelector('.chart-wrap') as HTMLElement | null;
+  const plot = document.getElementById('chart-plot');
   document.querySelectorAll<SVGGElement>('.bar-col').forEach((col) => {
     col.addEventListener('mousemove', (e) => {
       if (!tt || !wrap || !currentOverview) return;
+      plot?.classList.add('hovering');
+      document.querySelectorAll('.bar-col.active').forEach((n) => n.classList.remove('active'));
+      col.classList.add('active');
       const idx = Number(col.dataset.bucketIdx);
       const b = currentOverview.chart.buckets[idx];
       if (!b) return;
@@ -1027,8 +1311,15 @@ function bindEvents() {
       tt.classList.add('visible');
     });
     col.addEventListener('mouseleave', () => {
+      plot?.classList.remove('hovering');
+      col.classList.remove('active');
       tt?.classList.remove('visible');
     });
+  });
+
+  document.getElementById('btn-toggle-projects')?.addEventListener('click', () => {
+    showAllProjects = !showAllProjects;
+    renderApp();
   });
 
   document.querySelectorAll<HTMLTableRowElement>('tr.proj-row').forEach((row) => {
