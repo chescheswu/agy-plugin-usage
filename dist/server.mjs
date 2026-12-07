@@ -17330,8 +17330,10 @@ var QuotaEstimator = class {
       let buddyCredits = null;
       const rawBc = parsed?.buddyCredits;
       if (rawBc && typeof rawBc === "object") {
-        const bal = Number(rawBc.anchoredBalance);
-        const at = Number(rawBc.anchoredAtMs);
+        const hasRawBal = rawBc.anchoredBalance !== null && rawBc.anchoredBalance !== void 0 && rawBc.anchoredBalance !== "";
+        const bal = hasRawBal ? Number(rawBc.anchoredBalance) : NaN;
+        const hasRawAt = rawBc.anchoredAtMs !== null && rawBc.anchoredAtMs !== void 0 && rawBc.anchoredAtMs !== "";
+        const at = hasRawAt ? Number(rawBc.anchoredAtMs) : NaN;
         const mCap = Number(rawBc.monthlyCap ?? rawBc.budgetCredits);
         const rDay = Number(rawBc.refreshDay);
         buddyCredits = {
@@ -17384,8 +17386,18 @@ var QuotaEstimator = class {
     this.#persist();
     return this.#customLimits;
   }
-  resetLimits() {
-    this.#customLimits = {};
+  resetLimits({ ringKey = "all", includeSamples = false } = {}) {
+    if (ringKey === "all") {
+      this.#customLimits = {};
+      if (includeSamples) {
+        this.#samples = {};
+      }
+    } else if (RING_DEFS.some((d) => d.key === ringKey)) {
+      delete this.#customLimits[ringKey];
+      if (includeSamples) {
+        delete this.#samples[ringKey];
+      }
+    }
     this.#persist();
     return this.#customLimits;
   }
@@ -17396,6 +17408,7 @@ var QuotaEstimator = class {
     if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
       throw new Error("nativeRemainingPct must be between 0 and 100");
     }
+    delete this.#customLimits[ringKey];
     let blockStartMs = null;
     if (def.window === "5h") {
       const poolCalls = allCalls.filter((c) => c.pool === def.pool && c.timestampMs <= nowMs).sort((a, b) => a.timestampMs - b.timestampMs);
@@ -17418,8 +17431,16 @@ var QuotaEstimator = class {
     this.#persist();
     return this.#samples[ringKey];
   }
-  clearSamples({ ringKey = "all" } = {}) {
-    if (ringKey === "all") {
+  clearSamples({ ringKey = "all", sampleId = null } = {}) {
+    if (sampleId && RING_DEFS.some((d) => d.key === ringKey)) {
+      const existing = Array.isArray(this.#samples[ringKey]) ? this.#samples[ringKey] : [];
+      const filtered = existing.filter((s) => s.id !== sampleId);
+      if (filtered.length > 0) {
+        this.#samples[ringKey] = filtered;
+      } else {
+        delete this.#samples[ringKey];
+      }
+    } else if (ringKey === "all") {
       this.#samples = {};
     } else if (RING_DEFS.some((d) => d.key === ringKey)) {
       delete this.#samples[ringKey];
@@ -17427,7 +17448,13 @@ var QuotaEstimator = class {
     this.#persist();
     return this.#samples;
   }
-  saveBuddyCredits({ remainingCredits, monthlyCap = null, refreshDay = null, autoResetOnRefresh = true }, nowMs = Date.now()) {
+  saveBuddyCredits({
+    remainingCredits = null,
+    monthlyCap = null,
+    refreshDay = null,
+    autoResetOnRefresh = true,
+    clearAnchor = false
+  }, nowMs = Date.now()) {
     const prev = this.#buddyCredits || {
       anchoredBalance: null,
       anchoredAtMs: null,
@@ -17440,7 +17467,10 @@ var QuotaEstimator = class {
     const nextAuto = typeof autoResetOnRefresh === "boolean" ? autoResetOnRefresh : prev.autoResetOnRefresh !== false;
     let nextBal = prev.anchoredBalance;
     let nextAt = prev.anchoredAtMs;
-    if (remainingCredits !== null && remainingCredits !== void 0 && remainingCredits !== "") {
+    if (clearAnchor === true) {
+      nextBal = null;
+      nextAt = null;
+    } else if (remainingCredits !== null && remainingCredits !== void 0 && remainingCredits !== "") {
       const bal = Number(remainingCredits);
       if (!Number.isFinite(bal) || bal < 0) {
         throw new Error("remainingCredits must be >= 0");
@@ -17662,7 +17692,9 @@ var QuotaEstimator = class {
       const lastSampleInActiveWindow = lastSample !== null && (is5h ? blockStartMs !== null && lastSample.blockStartMs === blockStartMs : lastSample.timestampMs >= activeStartMs);
       let rawRemainingPct = 100;
       let method = isCustomLimit ? "custom_limit" : seedSource;
-      if (fittedWeights !== null) {
+      if (isCustomLimit) {
+        rawRemainingPct = 100 - usedUsd / limitUsd * 100;
+      } else if (fittedWeights !== null) {
         method = "ridge_regression";
         if (lastSampleInActiveWindow && lastSample) {
           const callsSince = activeCalls.filter((c) => c.timestampMs > lastSample.timestampMs);
@@ -17695,7 +17727,7 @@ var QuotaEstimator = class {
       if (burnCalls.length > 0) {
         const elapsedHours = Math.max(5 / 60, (nowMs - burnLookbackStart) / 36e5);
         burnUsdPerHr = round2(burnUsd / elapsedHours);
-        if (fittedWeights !== null) {
+        if (!isCustomLimit && fittedWeights !== null) {
           burnPctPerHr = round1(predictPctFromCalls(burnCalls, fittedWeights) / elapsedHours);
         } else {
           burnPctPerHr = round1(burnUsd / limitUsd * 100 / elapsedHours);
@@ -19157,10 +19189,16 @@ var TOOLS = [
   {
     name: "reset_estimated_limits",
     title: "Reset Estimated Usage Limits",
-    description: "App-only tool to reset custom estimated limits back to smart auto-seeded defaults.",
+    description: "App-only tool to clear custom quota limits (optionally for a single ring or including checkpoints).",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        ringKey: {
+          type: "string",
+          enum: ["all", "gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"]
+        },
+        includeSamples: { type: "boolean" }
+      },
       additionalProperties: false
     },
     _meta: {
@@ -19197,7 +19235,8 @@ var TOOLS = [
         ringKey: {
           type: "string",
           enum: ["all", "gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"]
-        }
+        },
+        sampleId: { type: "string" }
       },
       additionalProperties: false
     },
@@ -19215,7 +19254,8 @@ var TOOLS = [
         remainingCredits: { type: ["number", "null"], minimum: 0 },
         monthlyCap: { type: ["number", "null"], minimum: 1 },
         refreshDay: { type: ["number", "null"], minimum: 1, maximum: 28 },
-        autoResetOnRefresh: { type: "boolean" }
+        autoResetOnRefresh: { type: "boolean" },
+        clearAnchor: { type: "boolean" }
       },
       additionalProperties: false
     },
@@ -19317,7 +19357,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
     if (name === "reset_estimated_limits") {
-      quotaEstimator.resetLimits();
+      quotaEstimator.resetLimits({
+        ringKey: args.ringKey || "all",
+        includeSamples: Boolean(args.includeSamples)
+      });
       const overview = store.getOverview({ range: "7d" }, quotaEstimator);
       return {
         content: [{ type: "text", text: "Reset estimated usage limits to smart defaults." }],
@@ -19337,7 +19380,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
     if (name === "clear_quota_samples") {
-      quotaEstimator.clearSamples({ ringKey: args.ringKey || "all" });
+      quotaEstimator.clearSamples({
+        ringKey: args.ringKey || "all",
+        sampleId: args.sampleId || null
+      });
       const overview = store.getOverview({ range: "7d" }, quotaEstimator);
       return {
         content: [{ type: "text", text: "Cleared recorded quota checkpoints." }],
@@ -19350,7 +19396,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         remainingCredits: args.remainingCredits ?? null,
         monthlyCap: args.monthlyCap ?? null,
         refreshDay: args.refreshDay ?? null,
-        autoResetOnRefresh: args.autoResetOnRefresh ?? true
+        autoResetOnRefresh: args.autoResetOnRefresh ?? true,
+        clearAnchor: Boolean(args.clearAnchor)
       });
       const overview = store.getOverview({ range: "7d" }, quotaEstimator);
       return {

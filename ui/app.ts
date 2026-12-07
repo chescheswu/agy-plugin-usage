@@ -226,9 +226,16 @@ let expandedConvId: string | null = null;
 const detailCache = new Map<string, ConversationDetail>();
 let hiddenSeries = new Set<string>();
 let expandedModelPools = new Set<string>();
+type DialogMode =
+  | null
+  | { kind: 'ring'; ringKey: RingKey }
+  | { kind: 'codebuddy' }
+  | { kind: 'all'; tab: 'agy' | 'codebuddy' };
+
 let showAllProjects = false;
-let selectedCpRing: RingKey = 'gemini_5h';
-let checkpointFeedback = '';
+let activeDialog: DialogMode = null;
+let dialogFeedback: { type: 'ok' | 'err'; text: string } | null = null;
+let dialogAdvancedOpen = false;
 
 const filters = {
   range: '7d',
@@ -378,7 +385,7 @@ function renderRingCard(ring: QuotaRing): string {
       : `${fmtUsd(ring.usedUsd)} / ${fmtUsd(ring.limitUsd)} (${ring.callsInWindow} calls)`;
 
   return `
-    <button type="button" class="ring-card" data-open-limits="1" title="Click to edit ${esc(ring.label)} limit or record a calibration checkpoint">
+    <button type="button" class="ring-card" data-open-card="${ring.key}" title="Click to calibrate ${esc(ring.label)}">
       <div class="ring-col">
         <svg class="ring-svg" viewBox="0 0 36 36" aria-hidden="true">
           <circle class="ring-track" cx="18" cy="18" r="${r}" />
@@ -420,7 +427,7 @@ function renderCodeBuddyRingCard(bc: BuddyCreditsStatus | undefined): string {
   const burnStr = `Today -${bc.spentToday.toFixed(2)} · 7d -${bc.spent7d.toFixed(2)} cr`;
 
   return `
-    <button type="button" class="ring-card" data-open-limits="1" title="Click to configure CodeBuddy credits, monthly cap, and refresh day">
+    <button type="button" class="ring-card" data-open-card="codebuddy" title="Click to update CodeBuddy credits">
       <div class="ring-col">
         <svg class="ring-svg" viewBox="0 0 36 36" aria-hidden="true">
           <circle class="ring-track" cx="18" cy="18" r="${r}" />
@@ -459,7 +466,7 @@ function renderLimitsSection(overview: OverviewData): string {
           <span class="badge">5h Fixed Block + Weekly Cap</span>
           <span class="badge">${hasFitted ? 'Ridge Fitted + P90' : 'P90 Baseline'}</span>
         </div>
-        <button type="button" class="btn" id="btn-edit-limits">✎ Limits &amp; Calibrate</button>
+        <button type="button" class="btn" id="btn-edit-limits">✎ Calibrate</button>
       </div>
       <div class="rings-grid">${cards}</div>
     </section>
@@ -666,13 +673,13 @@ function renderProjectsSection(overview: OverviewData): string {
                   </div>
                 </div>
               </td>
-              <td class="right">${p.conversationsCount}</td>
-              <td class="right">${p.calls}</td>
-              <td class="right">${fmtCompact(p.uncached + p.cached)} <span class="ws-tag">(${p.cacheHitPct}%)</span></td>
-              <td class="right">${fmtCompact(p.output)} <span class="ws-tag">(${fmtCompact(p.thinking)} think)</span></td>
-              <td class="right"><strong>${fmtCompact(p.total)}</strong></td>
-              <td class="right">${valCell}</td>
-              <td class="right">${fmtTime(p.lastActiveMs)}</td>
+              <td class="right" data-label="Convs">${p.conversationsCount}</td>
+              <td class="right" data-label="Calls">${p.calls}</td>
+              <td class="right" data-label="Input (Cache)">${fmtCompact(p.uncached + p.cached)} <span class="ws-tag">(${p.cacheHitPct}%)</span></td>
+              <td class="right" data-label="Output (Think)">${fmtCompact(p.output)} <span class="ws-tag">(${fmtCompact(p.thinking)} think)</span></td>
+              <td class="right" data-label="Total"><strong>${fmtCompact(p.total)}</strong></td>
+              <td class="right" data-label="Value / Credits">${valCell}</td>
+              <td class="right" data-label="Last Active">${fmtTime(p.lastActiveMs)}</td>
             </tr>`;
         })
         .join('')
@@ -702,8 +709,8 @@ function renderProjectsSection(overview: OverviewData): string {
             : ''
         }
       </div>
-      <div class="table-wrap">
-        <table>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Usage by project">
+        <table class="responsive-table">
           <thead>
             <tr>
               <th>Project</th>
@@ -765,7 +772,7 @@ function renderConversationDetailHtml(detail: ConversationDetail): string {
   return `
     <div class="detail-panel">
       ${subHtml}
-      <div class="table-wrap">
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Conversation turn details">
         <table>
           <thead>
             <tr>
@@ -826,13 +833,13 @@ function renderApp() {
                   </div>
                 </div>
               </td>
-              <td class="right">${fmtTime(c.lastActiveMs)}</td>
-              <td class="right">${c.calls}</td>
-              <td class="right">${fmtCompact(c.uncached + c.cached)}</td>
-              <td class="right">${fmtCompact(c.thinking)}</td>
-              <td class="right">${fmtCompact(c.response)}</td>
-              <td class="right"><strong>${fmtCompact(c.total)}</strong></td>
-              <td class="right">${c.source === 'antigravity' ? fmtUsd(c.costUsd) : fmtCredits(c.credits)}</td>
+              <td class="right" data-label="Last Active">${fmtTime(c.lastActiveMs)}</td>
+              <td class="right" data-label="Calls">${c.calls}</td>
+              <td class="right" data-label="Input">${fmtCompact(c.uncached + c.cached)}</td>
+              <td class="right" data-label="Thinking">${fmtCompact(c.thinking)}</td>
+              <td class="right" data-label="Response">${fmtCompact(c.response)}</td>
+              <td class="right" data-label="Total"><strong>${fmtCompact(c.total)}</strong></td>
+              <td class="right" data-label="Value / Credits">${c.source === 'antigravity' ? fmtUsd(c.costUsd) : fmtCredits(c.credits)}</td>
             </tr>`;
           const detailRow = isExp
             ? `<tr class="detail-row"><td colspan="8">${
@@ -844,39 +851,249 @@ function renderApp() {
         .join('')
     : `<tr><td colspan="8" class="empty-state">No matching conversations</td></tr>`;
 
-  const limitEditRows = RING_ORDER.map((key) => {
-    const ring = ov.quotaRings[key];
-    const wInfo = ring.fittedWeights
-      ? ` · Fitted [${ring.fittedWeights.join(', ')}]%/1M`
-      : '';
-    return `
-      <div class="limit-edit-row">
-        <div>
-          <div style="font-weight:600;font-size:12.5px;">${esc(ring.label)}</div>
-          <div class="field-hint">Used ${fmtUsd(ring.usedUsd)} · P90 $${ring.autoSeedLimitUsd}${esc(wInfo)}</div>
-          ${ring.observedHit5hUsd ? `<div class="field-hint">Observed 429 peak $${ring.observedHit5hUsd}</div>` : ''}
-        </div>
-        <div class="field">
-          <label for="lim-${key}">Limit ($)</label>
-          <input class="input num" id="lim-${key}" type="number" min="1" step="0.5" value="${ring.limitUsd}" required />
-        </div>
-        <div class="field">
-          <label for="fit-${key}">Quick Solve (%)</label>
-          <input class="input num" id="fit-${key}" data-fit-key="${key}" type="number" min="0" max="99.9" step="0.1"
-            placeholder="${ring.usedUsd > 0 ? 'e.g. 82' : 'Idle'}" ${ring.usedUsd <= 0 ? 'disabled' : ''} />
-        </div>
-      </div>
-    `;
-  }).join('');
+function ringMethodSummary(ring: QuotaRing): string {
+  if (ring.isWeeklyCapped) return 'Weekly Cap';
+  switch (ring.method) {
+    case 'ridge_regression':
+      return `Calibrated (${ring.sampleCount} pts)`;
+    case 'anchored_single':
+      return 'Calibrated (1 pt)';
+    case 'observed_429':
+      return 'Observed 429';
+    case 'custom_limit':
+      return 'Custom $ Limit';
+    default:
+      return 'Auto Baseline';
+  }
+}
 
-  const totalSamples = RING_ORDER.reduce((a, k) => a + ov.quotaRings[k].sampleCount, 0);
-  const selRingSamples = ov.quotaRings[selectedCpRing]?.samples || [];
-  const sampleChipsHtml = selRingSamples.length
-    ? `<div class="sample-list">${selRingSamples
-        .slice(-5)
-        .map((s) => `<span class="sample-chip">${fmtTime(s.timestampMs)} → ${Math.round(s.nativeRemainingPct)}%</span>`)
+function renderFeedbackHtml(): string {
+  if (!dialogFeedback) return '';
+  const cls = dialogFeedback.type === 'err' ? 'cp-msg err' : 'cp-msg';
+  return `<div class="${cls}">${esc(dialogFeedback.text)}</div>`;
+}
+
+function renderCodeBuddyDialogBody(ov: OverviewData): string {
+  const bc = ov.buddyCredits;
+  if (!bc) {
+    return `<div class="field-hint">No CodeBuddy credit data available.</div>`;
+  }
+  const modeStr = bc.anchored ? 'Manual anchor' : 'Cycle estimate';
+  return `
+    <div class="dlg-summary">
+      Current: <strong>${bc.remainingCredits.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })}</strong> / ${Math.round(bc.monthlyCap).toLocaleString('en-US')} cr · ${modeStr}
+    </div>
+    <form id="cb-balance-form" class="dlg-section">
+      <div class="field">
+        <label for="cb-rem-input">Current remaining credits</label>
+        <div class="field-hint">Enter the remaining credits shown in CodeBuddy to anchor tracking.</div>
+      </div>
+      <div class="cal-primary-row">
+        <input class="input num" id="cb-rem-input" type="number" min="0" step="0.01"
+          value="" placeholder="Current: ${bc.remainingCredits.toFixed(2)}" required />
+        <button type="submit" class="btn btn-primary">Update Balance</button>
+      </div>
+      ${renderFeedbackHtml()}
+    </form>
+
+    <details class="adv-details" id="dialog-adv" ${dialogAdvancedOpen ? 'open' : ''}>
+      <summary>Cycle settings</summary>
+      <div class="adv-body">
+        <form id="cb-cycle-form" class="dlg-section">
+          <div class="checkpoint-row">
+            <div class="field">
+              <label for="cb-cap-input">Monthly Cap</label>
+              <input class="input num" id="cb-cap-input" type="number" min="1" step="1" style="width:115px;"
+                value="${bc.monthlyCap}" required />
+            </div>
+            <div class="field">
+              <label for="cb-day-input">Refresh Day (1-28)</label>
+              <input class="input num" id="cb-day-input" type="number" min="1" max="28" step="1" style="width:110px;"
+                value="${bc.refreshDay}" required />
+            </div>
+            <button type="submit" class="btn" style="align-self:end;">Save Cycle Settings</button>
+          </div>
+          <label class="dlg-check">
+            <input type="checkbox" id="cb-auto-input" ${bc.autoResetOnRefresh !== false ? 'checked' : ''} />
+            Auto-reset remaining credits to Monthly Cap on refresh day
+          </label>
+        </form>
+        ${
+          bc.anchored
+            ? `<div class="adv-actions">
+                <button type="button" class="btn" id="btn-cb-clear-anchor">Clear Manual Anchor</button>
+               </div>`
+            : ''
+        }
+      </div>
+    </details>
+  `;
+}
+
+function renderSingleRingDialog(ov: OverviewData, ringKey: RingKey): string {
+  const ring = ov.quotaRings[ringKey];
+  const samplesHtml = ring.samples.length
+    ? `<div class="sample-list">${ring.samples
+        .slice(-6)
+        .map(
+          (s) =>
+            `<span class="sample-chip">${fmtTime(s.timestampMs)} → ${s.nativeRemainingPct}%<button type="button" class="chip-del" data-del-sample-ring="${ring.key}" data-del-sample-id="${esc(
+              s.id
+            )}" title="Delete checkpoint" aria-label="Delete checkpoint">×</button></span>`
+        )
         .join('')}</div>`
-    : `<div class="field-hint">No checkpoints recorded for this window yet.</div>`;
+    : `<div class="field-hint">No checkpoints recorded for this quota yet.</div>`;
+
+  return `
+    <div class="dialog-head">
+      <div class="dlg-head-title">
+        <h3>${esc(ring.label)}</h3>
+        <span class="ring-tag-muted">${Math.round(ring.remainingPct)}% · ${esc(ringMethodSummary(ring))}</span>
+      </div>
+      <button type="button" class="btn" id="limits-close" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <form id="ring-calibrate-form" class="dlg-section">
+        <div class="field">
+          <label for="ring-pct-input">Current remaining %</label>
+          <div class="field-hint">Enter the remaining % shown in Antigravity to calibrate this quota.</div>
+        </div>
+        <div class="cal-primary-row">
+          <input class="input num" id="ring-pct-input" type="number" min="0" max="100" step="0.1"
+            placeholder="e.g. 85" required />
+          <button type="submit" class="btn btn-primary">Calibrate</button>
+        </div>
+        ${renderFeedbackHtml()}
+      </form>
+
+      <details class="adv-details" id="dialog-adv" ${dialogAdvancedOpen ? 'open' : ''}>
+        <summary>Advanced: Custom limit &amp; history</summary>
+        <div class="adv-body">
+          <form id="ring-limit-form" class="dlg-section">
+            <div class="field">
+              <label for="ring-limit-input">Custom limit ($)</label>
+              <div class="field-hint">Used ${fmtUsd(ring.usedUsd)} · Auto baseline $${ring.autoSeedLimitUsd}${
+                ring.sampleCount > 0 ? ' · Saving a custom limit overrides checkpoint calibration.' : ''
+              }</div>
+            </div>
+            <div class="cal-primary-row">
+              <input class="input num" id="ring-limit-input" type="number" min="1" step="0.5"
+                value="${ring.limitUsd}" required />
+              <button type="submit" class="btn">Save Limit</button>
+            </div>
+          </form>
+
+          <div class="dlg-section">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span class="field-label-sm">Checkpoints (${ring.samples.length})</span>
+              ${
+                ring.samples.length > 0
+                  ? `<button type="button" class="btn btn-sm" data-clear-ring="${ring.key}">Clear history</button>`
+                  : ''
+              }
+            </div>
+            ${samplesHtml}
+          </div>
+
+          <div class="adv-actions">
+            <button type="button" class="btn" id="btn-reset-ring" data-reset-ring="${ring.key}">Reset to Auto</button>
+          </div>
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+function renderAllDialog(ov: OverviewData, tab: 'agy' | 'codebuddy'): string {
+  const agyTabHtml = `
+    ${renderFeedbackHtml()}
+    <div class="all-rings-list">
+      ${RING_ORDER.map((k) => {
+        const r = ov.quotaRings[k];
+        return `
+          <div class="all-ring-row">
+            <div class="all-ring-info">
+              <div style="font-weight:600;font-size:12.5px;">${esc(r.label)}</div>
+              <div class="field-hint">${Math.round(r.remainingPct)}% left · ${fmtUsd(r.usedUsd)} / ${fmtUsd(r.limitUsd)} · ${esc(
+                ringMethodSummary(r)
+              )}</div>
+            </div>
+            <form class="inline-cal-form" data-cal-ring="${r.key}">
+              <input class="input num" type="number" min="0" max="100" step="0.1" placeholder="Rem %" aria-label="${esc(
+                r.label
+              )} remaining %" required />
+              <button type="submit" class="btn btn-primary">Calibrate</button>
+              <button type="button" class="btn" data-open-card="${r.key}" title="Open ${esc(r.label)} details">Details ›</button>
+            </form>
+          </div>
+        `;
+      }).join('')}
+    </div>
+
+    <details class="adv-details" id="dialog-adv" ${dialogAdvancedOpen ? 'open' : ''}>
+      <summary>Advanced: Custom $ limits</summary>
+      <div class="adv-body">
+        <form id="limits-all-form" class="dlg-section">
+          <div class="field-hint">Set explicit compute-$ limits (overrides checkpoint calibration when saved).</div>
+          <div class="all-limits-grid">
+            ${RING_ORDER.map((k) => {
+              const r = ov.quotaRings[k];
+              return `
+                <div class="field">
+                  <label for="lim-${k}">${esc(r.label)} ($)</label>
+                  <input class="input num" id="lim-${k}" type="number" min="1" step="0.5" value="${r.limitUsd}" required />
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <div class="adv-actions" style="justify-content:space-between;">
+            <button type="button" class="btn" id="limits-reset">Reset All to Auto</button>
+            <button type="submit" class="btn btn-primary">Save Limits</button>
+          </div>
+        </form>
+      </div>
+    </details>
+  `;
+
+  return `
+    <div class="dialog-head">
+      <h3>Calibrate Quotas &amp; Credits</h3>
+      <button type="button" class="btn" id="limits-close" aria-label="Close">✕</button>
+    </div>
+    <div class="dlg-tabs" role="tablist">
+      <button type="button" class="dlg-tab ${tab === 'agy' ? 'active' : ''}" data-dlg-tab="agy">Antigravity</button>
+      <button type="button" class="dlg-tab ${tab === 'codebuddy' ? 'active' : ''}" data-dlg-tab="codebuddy">CodeBuddy</button>
+    </div>
+    <div class="dialog-body">
+      ${tab === 'agy' ? agyTabHtml : renderCodeBuddyDialogBody(ov)}
+    </div>
+  `;
+}
+
+function renderDialogHtml(ov: OverviewData): string {
+  if (!activeDialog) {
+    return `<dialog class="limits-dialog" id="limits-dialog"></dialog>`;
+  }
+  const isCompact = activeDialog.kind !== 'all';
+  let inner = '';
+  if (activeDialog.kind === 'ring') {
+    inner = renderSingleRingDialog(ov, activeDialog.ringKey);
+  } else if (activeDialog.kind === 'codebuddy') {
+    inner = `
+      <div class="dialog-head">
+        <h3>CodeBuddy Credits</h3>
+        <button type="button" class="btn" id="limits-close" aria-label="Close">✕</button>
+      </div>
+      <div class="dialog-body">${renderCodeBuddyDialogBody(ov)}</div>
+    `;
+  } else {
+    inner = renderAllDialog(ov, activeDialog.tab);
+  }
+  return `<dialog class="limits-dialog ${isCompact ? 'compact' : ''}" id="limits-dialog">${inner}</dialog>`;
+}
 
   root.innerHTML = `
     <div class="app-shell">
@@ -1028,8 +1245,8 @@ function renderApp() {
             <input class="input" id="inp-search" type="search" placeholder="Search title, project, path…" value="${esc(filters.search)}" />
           </div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Usage by conversation">
+          <table class="responsive-table">
             <thead>
               <tr>
                 <th>Conversation</th>
@@ -1052,77 +1269,46 @@ function renderApp() {
       </div>
     </div>
 
-    <dialog class="limits-dialog" id="limits-dialog">
-      <form method="dialog" id="limits-form">
-        <div class="dialog-head">
-          <h3>Estimated Usage Limits &amp; Calibration</h3>
-          <button type="button" class="btn" id="limits-close">✕</button>
-        </div>
-        <div class="dialog-body">
-          <div class="checkpoint-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong style="font-size:12px;">Multi-Point Calibration (Ridge Regression · ${totalSamples} pts)</strong>
-              ${
-                totalSamples > 0
-                  ? `<button type="button" class="btn" id="btn-clear-samples" style="padding:3px 8px;font-size:11px;">Clear Samples</button>`
-                  : ''
-              }
-            </div>
-            <div class="field-hint">Record native remaining % checkpoints over time to fit Uncached / Cached / Output weights automatically across resets.</div>
-            <div class="checkpoint-row">
-              <select class="select" id="cp-ring">
-                ${RING_ORDER.map(
-                  (k) => `<option value="${k}" ${selectedCpRing === k ? 'selected' : ''}>${esc(ov.quotaRings[k].label)}</option>`
-                ).join('')}
-              </select>
-              <input class="input num" id="cp-pct" type="number" min="0" max="100" step="1" placeholder="Remaining % (e.g. 89)" style="width:165px;" />
-              <button type="button" class="btn btn-primary" id="btn-record-sample">Record Point</button>
-            </div>
-            ${checkpointFeedback ? `<div class="cp-msg">${esc(checkpointFeedback)}</div>` : ''}
-            ${sampleChipsHtml}
-          </div>
-
-          <div class="checkpoint-box">
-            <strong style="font-size:12px;">CodeBuddy Credits &amp; Monthly Refresh</strong>
-            <div class="checkpoint-row">
-              <div class="field">
-                <label for="bc-rem">Remaining Credits</label>
-                <input class="input num" id="bc-rem" type="number" min="0" step="0.01" style="width:130px;"
-                  value="${ov.buddyCredits?.remainingCredits ?? ''}" placeholder="e.g. 5009.21" />
-              </div>
-              <div class="field">
-                <label for="bc-cap">Monthly Cap</label>
-                <input class="input num" id="bc-cap" type="number" min="1" step="1" style="width:110px;"
-                  value="${ov.buddyCredits?.monthlyCap ?? 4000}" />
-              </div>
-              <div class="field">
-                <label for="bc-day">Refresh Day (1-28)</label>
-                <input class="input num" id="bc-day" type="number" min="1" max="28" step="1" style="width:105px;"
-                  value="${ov.buddyCredits?.refreshDay ?? 4}" />
-              </div>
-              <button type="button" class="btn btn-primary" id="btn-save-buddy" style="align-self:end;">Save CodeBuddy</button>
-            </div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--txt-2);cursor:pointer;">
-              <input type="checkbox" id="bc-auto" ${ov.buddyCredits?.autoResetOnRefresh !== false ? 'checked' : ''} />
-              Auto-reset remaining credits to Monthly Cap on refresh day
-            </label>
-          </div>
-
-          <div class="field-hint">Or edit AGY compute-$ limits directly:</div>
-          ${limitEditRows}
-        </div>
-        <div class="dialog-foot">
-          <button type="button" class="btn" id="limits-reset">Reset to P90 Defaults</button>
-          <div style="display:flex;gap:8px;">
-            <button type="button" class="btn" id="limits-cancel">Cancel</button>
-            <button type="submit" class="btn btn-primary">Save Limits</button>
-          </div>
-        </div>
-      </form>
-    </dialog>
+    ${renderDialogHtml(ov)}
   `;
 
   bindEvents();
+
+  if (activeDialog !== null) {
+    const dlg = document.getElementById('limits-dialog') as HTMLDialogElement | null;
+    if (dlg && !dlg.open) {
+      dlg.showModal();
+    }
+  }
+}
+
+async function callToolChecked(name: string, args: Record<string, unknown>): Promise<boolean> {
+  try {
+    const res = (await app.callServerTool({ name, arguments: args })) as {
+      isError?: boolean;
+      content?: Array<{ text?: string }>;
+    };
+    if (res?.isError) {
+      const msg = res.content?.[0]?.text || `Action failed (${name}).`;
+      dialogFeedback = { type: 'err', text: msg };
+      return false;
+    }
+    return true;
+  } catch (err) {
+    dialogFeedback = {
+      type: 'err',
+      text: err instanceof Error ? err.message : String(err),
+    };
+    return false;
+  }
+}
+
+function closeDialog() {
+  const dlg = document.getElementById('limits-dialog') as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+  activeDialog = null;
+  dialogFeedback = null;
+  dialogAdvancedOpen = false;
 }
 
 function bindEvents() {
@@ -1135,104 +1321,272 @@ function bindEvents() {
       autoRefreshTimer = null;
     }
     if (autoRefreshEnabled) {
-      autoRefreshTimer = window.setInterval(() => void fetchOverview(), 30_000);
+      autoRefreshTimer = window.setInterval(() => {
+        if (activeDialog === null) void fetchOverview();
+      }, 30_000);
     }
     renderApp();
   });
 
   const dlg = document.getElementById('limits-dialog') as HTMLDialogElement | null;
-  const openDlg = () => dlg?.showModal();
-  document.getElementById('btn-edit-limits')?.addEventListener('click', openDlg);
-  document.querySelectorAll<HTMLElement>('[data-open-limits]').forEach((el) => {
-    el.addEventListener('click', openDlg);
+  document.getElementById('btn-edit-limits')?.addEventListener('click', () => {
+    activeDialog = { kind: 'all', tab: 'agy' };
+    dialogFeedback = null;
+    dialogAdvancedOpen = false;
+    renderApp();
   });
-  document.getElementById('limits-close')?.addEventListener('click', () => dlg?.close());
-  document.getElementById('limits-cancel')?.addEventListener('click', () => dlg?.close());
 
-  document.querySelectorAll<HTMLInputElement>('[data-fit-key]').forEach((inp) => {
-    inp.addEventListener('input', () => {
-      if (!currentOverview) return;
-      const key = inp.dataset.fitKey as RingKey;
-      const ring = currentOverview.quotaRings[key];
-      const pct = Number(inp.value);
-      const limEl = document.getElementById(`lim-${key}`) as HTMLInputElement | null;
-      if (limEl && ring && ring.usedUsd > 0 && Number.isFinite(pct) && pct >= 0 && pct < 100) {
-        const solved = Math.max(1, Math.round((ring.usedUsd / (1 - pct / 100)) * 100) / 100);
-        limEl.value = String(solved);
-      }
+  document.querySelectorAll<HTMLElement>('[data-open-card]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const target = el.dataset.openCard;
+      if (!target) return;
+      dialogFeedback = null;
+      dialogAdvancedOpen = false;
+      activeDialog = target === 'codebuddy' ? { kind: 'codebuddy' } : { kind: 'ring', ringKey: target as RingKey };
+      renderApp();
     });
   });
 
-  document.getElementById('limits-form')?.addEventListener('submit', async (e) => {
+  document.getElementById('limits-close')?.addEventListener('click', () => {
+    closeDialog();
+  });
+
+  dlg?.addEventListener('click', (e) => {
+    if (e.target === dlg) {
+      closeDialog();
+    }
+  });
+
+  dlg?.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    closeDialog();
+  });
+
+  document.getElementById('dialog-adv')?.addEventListener('toggle', (e) => {
+    dialogAdvancedOpen = (e.currentTarget as HTMLDetailsElement).open;
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-dlg-tab]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const tab = el.dataset.dlgTab as 'agy' | 'codebuddy';
+      activeDialog = { kind: 'all', tab };
+      dialogFeedback = null;
+      dialogAdvancedOpen = false;
+      renderApp();
+    });
+  });
+
+  // Single-ring % calibration
+  document.getElementById('ring-calibrate-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (activeDialog?.kind !== 'ring') return;
+    const ringKey = activeDialog.ringKey;
+    const rawStr = (document.getElementById('ring-pct-input') as HTMLInputElement)?.value;
+    const pctVal = Number(rawStr);
+    if (rawStr === '' || !Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
+      dialogFeedback = { type: 'err', text: 'Please enter a number between 0 and 100.' };
+      renderApp();
+      return;
+    }
+    const rounded = Math.round(pctVal * 10) / 10;
+    const ok = await callToolChecked('record_quota_sample', { ringKey, nativeRemainingPct: rounded });
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = {
+      type: 'ok',
+      text: `Calibrated ${currentOverview?.quotaRings[ringKey]?.label || ringKey} to ${rounded}%`,
+    };
+    await fetchOverview();
+  });
+
+  // Single-ring custom $ limit
+  document.getElementById('ring-limit-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (activeDialog?.kind !== 'ring') return;
+    const ringKey = activeDialog.ringKey;
+    const val = Number((document.getElementById('ring-limit-input') as HTMLInputElement)?.value);
+    if (!Number.isFinite(val) || val < 1) {
+      dialogFeedback = { type: 'err', text: 'Limit must be at least $1.' };
+      renderApp();
+      return;
+    }
+    const ok = await callToolChecked('save_estimated_limits', { [ringKey]: val });
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = { type: 'ok', text: `Saved custom limit $${val.toFixed(2)}.` };
+    await fetchOverview();
+  });
+
+  // Delete single checkpoint chip
+  document.querySelectorAll<HTMLElement>('[data-del-sample-id]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ringKey = btn.dataset.delSampleRing as RingKey;
+      const sampleId = btn.dataset.delSampleId;
+      if (!ringKey || !sampleId) return;
+      const ok = await callToolChecked('clear_quota_samples', { ringKey, sampleId });
+      if (!ok) {
+        renderApp();
+        return;
+      }
+      dialogFeedback = { type: 'ok', text: 'Deleted checkpoint.' };
+      await fetchOverview();
+    });
+  });
+
+  // Clear history for one ring
+  document.querySelectorAll<HTMLElement>('[data-clear-ring]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ringKey = btn.dataset.clearRing as RingKey;
+      if (!ringKey) return;
+      const ok = await callToolChecked('clear_quota_samples', { ringKey });
+      if (!ok) {
+        renderApp();
+        return;
+      }
+      dialogFeedback = { type: 'ok', text: 'Cleared checkpoints for this quota.' };
+      await fetchOverview();
+    });
+  });
+
+  // Reset single ring to Auto
+  document.getElementById('btn-reset-ring')?.addEventListener('click', async (e) => {
+    const ringKey = (e.currentTarget as HTMLElement).dataset.resetRing as RingKey;
+    if (!ringKey) return;
+    const ok = await callToolChecked('reset_estimated_limits', { ringKey, includeSamples: true });
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = { type: 'ok', text: 'Reset this quota to auto baseline.' };
+    await fetchOverview();
+  });
+
+  // Full dialog inline % calibration per ring
+  document.querySelectorAll<HTMLFormElement>('.inline-cal-form').forEach((form) => {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const ringKey = form.dataset.calRing as RingKey;
+      const inp = form.querySelector('input') as HTMLInputElement | null;
+      const rawStr = inp?.value ?? '';
+      const pctVal = Number(rawStr);
+      if (!ringKey || rawStr === '' || !Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
+        dialogFeedback = { type: 'err', text: 'Please enter a number between 0 and 100.' };
+        renderApp();
+        return;
+      }
+      const rounded = Math.round(pctVal * 10) / 10;
+      const ok = await callToolChecked('record_quota_sample', { ringKey, nativeRemainingPct: rounded });
+      if (!ok) {
+        renderApp();
+        return;
+      }
+      dialogFeedback = {
+        type: 'ok',
+        text: `Calibrated ${currentOverview?.quotaRings[ringKey]?.label || ringKey} to ${rounded}%`,
+      };
+      await fetchOverview();
+    });
+  });
+
+  // Full dialog save all custom $ limits
+  document.getElementById('limits-all-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const payload: Record<string, number> = {};
     for (const key of RING_ORDER) {
       const val = Number((document.getElementById(`lim-${key}`) as HTMLInputElement)?.value);
-      if (Number.isFinite(val) && val > 0) payload[key] = val;
+      if (!Number.isFinite(val) || val < 1) {
+        dialogFeedback = { type: 'err', text: 'All limits must be at least $1.' };
+        renderApp();
+        return;
+      }
+      payload[key] = val;
     }
-    await app.callServerTool({ name: 'save_estimated_limits', arguments: payload });
-    dlg?.close();
-    await fetchOverview();
-  });
-
-  document.getElementById('limits-reset')?.addEventListener('click', async () => {
-    await app.callServerTool({ name: 'reset_estimated_limits', arguments: {} });
-    dlg?.close();
-    await fetchOverview();
-  });
-
-  document.getElementById('cp-ring')?.addEventListener('change', (e) => {
-    selectedCpRing = (e.target as HTMLSelectElement).value as RingKey;
-    checkpointFeedback = '';
-    renderApp();
-    (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
-  });
-
-  document.getElementById('btn-record-sample')?.addEventListener('click', async () => {
-    const ringKey = (document.getElementById('cp-ring') as HTMLSelectElement)?.value as RingKey;
-    const rawStr = (document.getElementById('cp-pct') as HTMLInputElement)?.value;
-    const pctVal = Number(rawStr);
-    if (!ringKey || rawStr === '' || !Number.isFinite(pctVal) || pctVal < 0 || pctVal > 100) {
-      checkpointFeedback = 'Please enter a number between 0 and 100.';
+    const ok = await callToolChecked('save_estimated_limits', payload);
+    if (!ok) {
       renderApp();
-      (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
       return;
     }
-    selectedCpRing = ringKey;
-    await app.callServerTool({
-      name: 'record_quota_sample',
-      arguments: { ringKey, nativeRemainingPct: Math.round(pctVal) },
-    });
-    checkpointFeedback = `Recorded ${currentOverview?.quotaRings[ringKey]?.label || ringKey} = ${Math.round(pctVal)}%`;
+    dialogFeedback = { type: 'ok', text: 'Saved custom limits.' };
     await fetchOverview();
-    (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
   });
 
-  document.getElementById('btn-clear-samples')?.addEventListener('click', async () => {
-    await app.callServerTool({
-      name: 'clear_quota_samples',
-      arguments: { ringKey: 'all' },
-    });
-    checkpointFeedback = 'Cleared all checkpoints.';
+  // Full dialog reset all
+  document.getElementById('limits-reset')?.addEventListener('click', async () => {
+    const ok = await callToolChecked('reset_estimated_limits', { ringKey: 'all', includeSamples: true });
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = { type: 'ok', text: 'Reset all quotas to auto baseline.' };
     await fetchOverview();
-    (document.getElementById('limits-dialog') as HTMLDialogElement | null)?.showModal();
   });
 
-  document.getElementById('btn-save-buddy')?.addEventListener('click', async () => {
-    const remStr = (document.getElementById('bc-rem') as HTMLInputElement)?.value;
-    const capStr = (document.getElementById('bc-cap') as HTMLInputElement)?.value;
-    const dayStr = (document.getElementById('bc-day') as HTMLInputElement)?.value;
-    const autoResetOnRefresh = Boolean((document.getElementById('bc-auto') as HTMLInputElement)?.checked);
-
-    const remainingCredits = remStr !== '' && Number.isFinite(Number(remStr)) ? Number(remStr) : null;
-    const monthlyCap = capStr !== '' && Number(capStr) > 0 ? Number(capStr) : null;
-    const refreshDay = dayStr !== '' && Number(dayStr) >= 1 && Number(dayStr) <= 28 ? Number(dayStr) : null;
-
-    await app.callServerTool({
-      name: 'save_buddy_credits',
-      arguments: { remainingCredits, monthlyCap, refreshDay, autoResetOnRefresh },
+  // CodeBuddy balance anchor form
+  document.getElementById('cb-balance-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const remStr = (document.getElementById('cb-rem-input') as HTMLInputElement)?.value;
+    const remVal = Number(remStr);
+    if (remStr === '' || !Number.isFinite(remVal) || remVal < 0) {
+      dialogFeedback = { type: 'err', text: 'Please enter a valid credit balance (>= 0).' };
+      renderApp();
+      return;
+    }
+    const ok = await callToolChecked('save_buddy_credits', {
+      remainingCredits: remVal,
+      monthlyCap: null,
+      refreshDay: null,
+      autoResetOnRefresh: currentOverview?.buddyCredits?.autoResetOnRefresh !== false,
     });
-    dlg?.close();
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = { type: 'ok', text: `Anchored CodeBuddy balance at ${remVal.toFixed(2)} cr.` };
+    await fetchOverview();
+  });
+
+  // CodeBuddy cycle settings form (never re-anchors balance)
+  document.getElementById('cb-cycle-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const capVal = Number((document.getElementById('cb-cap-input') as HTMLInputElement)?.value);
+    const dayVal = Number((document.getElementById('cb-day-input') as HTMLInputElement)?.value);
+    const autoResetOnRefresh = Boolean((document.getElementById('cb-auto-input') as HTMLInputElement)?.checked);
+    if (!Number.isFinite(capVal) || capVal < 1) {
+      dialogFeedback = { type: 'err', text: 'Monthly cap must be at least 1.' };
+      renderApp();
+      return;
+    }
+    if (!Number.isFinite(dayVal) || dayVal < 1 || dayVal > 28) {
+      dialogFeedback = { type: 'err', text: 'Refresh day must be between 1 and 28.' };
+      renderApp();
+      return;
+    }
+    const ok = await callToolChecked('save_buddy_credits', {
+      remainingCredits: null,
+      monthlyCap: capVal,
+      refreshDay: Math.round(dayVal),
+      autoResetOnRefresh,
+    });
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = { type: 'ok', text: 'Saved cycle settings.' };
+    await fetchOverview();
+  });
+
+  // CodeBuddy clear manual anchor
+  document.getElementById('btn-cb-clear-anchor')?.addEventListener('click', async () => {
+    const ok = await callToolChecked('save_buddy_credits', { clearAnchor: true });
+    if (!ok) {
+      renderApp();
+      return;
+    }
+    dialogFeedback = { type: 'ok', text: 'Cleared manual anchor.' };
     await fetchOverview();
   });
 
@@ -1284,37 +1638,69 @@ function bindEvents() {
   const tt = document.getElementById('chart-tooltip');
   const wrap = document.querySelector('.chart-wrap') as HTMLElement | null;
   const plot = document.getElementById('chart-plot');
+  let pinnedBarIdx: number | null = null;
+
+  const hideBarTooltip = () => {
+    pinnedBarIdx = null;
+    plot?.classList.remove('hovering');
+    document.querySelectorAll('.bar-col.active').forEach((n) => n.classList.remove('active'));
+    tt?.classList.remove('visible');
+  };
+
+  const showBarTooltip = (col: SVGGElement, clientX: number) => {
+    if (!tt || !wrap || !currentOverview) return;
+    plot?.classList.add('hovering');
+    document.querySelectorAll('.bar-col.active').forEach((n) => n.classList.remove('active'));
+    col.classList.add('active');
+    const idx = Number(col.dataset.bucketIdx);
+    const b = currentOverview.chart.buckets[idx];
+    if (!b) return;
+    const total = b.uncached + b.cached + b.thinking + b.response;
+    tt.innerHTML = `
+      <div style="font-weight:600;margin-bottom:4px;">${esc(b.key)} (${b.calls} calls · ${fmtUsd(b.costUsd)})</div>
+      <div class="tt-row"><span>Cached</span><span>${fmtExact(b.cached)}</span></div>
+      <div class="tt-row"><span>Uncached</span><span>${fmtExact(b.uncached)}</span></div>
+      <div class="tt-row"><span>Thinking</span><span>${fmtExact(b.thinking)}</span></div>
+      <div class="tt-row"><span>Response</span><span>${fmtExact(b.response)}</span></div>
+      <div class="tt-row" style="border-top:1px solid var(--brd-2);padding-top:3px;margin-top:4px;font-weight:600;">
+        <span>Total</span><span>${fmtExact(total)}</span>
+      </div>
+    `;
+    tt.classList.add('visible');
+    const rect = wrap.getBoundingClientRect();
+    const ttW = tt.offsetWidth || 185;
+    const left = Math.min(Math.max(8, rect.width - ttW - 8), Math.max(8, clientX - rect.left + 12));
+    tt.style.left = `${left}px`;
+    tt.style.top = '8px';
+  };
+
   document.querySelectorAll<SVGGElement>('.bar-col').forEach((col) => {
     col.addEventListener('mousemove', (e) => {
-      if (!tt || !wrap || !currentOverview) return;
-      plot?.classList.add('hovering');
-      document.querySelectorAll('.bar-col.active').forEach((n) => n.classList.remove('active'));
-      col.classList.add('active');
-      const idx = Number(col.dataset.bucketIdx);
-      const b = currentOverview.chart.buckets[idx];
-      if (!b) return;
-      const total = b.uncached + b.cached + b.thinking + b.response;
-      tt.innerHTML = `
-        <div style="font-weight:600;margin-bottom:4px;">${esc(b.key)} (${b.calls} calls · ${fmtUsd(b.costUsd)})</div>
-        <div class="tt-row"><span>Cached</span><span>${fmtExact(b.cached)}</span></div>
-        <div class="tt-row"><span>Uncached</span><span>${fmtExact(b.uncached)}</span></div>
-        <div class="tt-row"><span>Thinking</span><span>${fmtExact(b.thinking)}</span></div>
-        <div class="tt-row"><span>Response</span><span>${fmtExact(b.response)}</span></div>
-        <div class="tt-row" style="border-top:1px solid var(--brd-2);padding-top:3px;margin-top:4px;font-weight:600;">
-          <span>Total</span><span>${fmtExact(total)}</span>
-        </div>
-      `;
-      const rect = wrap.getBoundingClientRect();
-      const left = Math.min(rect.width - 185, Math.max(8, e.clientX - rect.left + 12));
-      tt.style.left = `${left}px`;
-      tt.style.top = '8px';
-      tt.classList.add('visible');
+      if (pinnedBarIdx !== null) return;
+      showBarTooltip(col, e.clientX);
     });
     col.addEventListener('mouseleave', () => {
-      plot?.classList.remove('hovering');
-      col.classList.remove('active');
-      tt?.classList.remove('visible');
+      if (pinnedBarIdx !== null) return;
+      hideBarTooltip();
     });
+    col.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = Number(col.dataset.bucketIdx);
+      if (pinnedBarIdx === idx) {
+        hideBarTooltip();
+        return;
+      }
+      pinnedBarIdx = idx;
+      const colRect = col.getBoundingClientRect();
+      const clientX = (e as MouseEvent).clientX || colRect.left + colRect.width / 2;
+      showBarTooltip(col, clientX);
+    });
+  });
+
+  document.addEventListener('click', (e) => {
+    if (pinnedBarIdx !== null && !(e.target as Element)?.closest('.bar-col')) {
+      hideBarTooltip();
+    }
   });
 
   document.getElementById('btn-toggle-projects')?.addEventListener('click', () => {

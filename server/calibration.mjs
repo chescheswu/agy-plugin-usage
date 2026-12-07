@@ -325,8 +325,16 @@ export class QuotaEstimator {
       let buddyCredits = null;
       const rawBc = parsed?.buddyCredits;
       if (rawBc && typeof rawBc === 'object') {
-        const bal = Number(rawBc.anchoredBalance);
-        const at = Number(rawBc.anchoredAtMs);
+        const hasRawBal =
+          rawBc.anchoredBalance !== null &&
+          rawBc.anchoredBalance !== undefined &&
+          rawBc.anchoredBalance !== '';
+        const bal = hasRawBal ? Number(rawBc.anchoredBalance) : NaN;
+        const hasRawAt =
+          rawBc.anchoredAtMs !== null &&
+          rawBc.anchoredAtMs !== undefined &&
+          rawBc.anchoredAtMs !== '';
+        const at = hasRawAt ? Number(rawBc.anchoredAtMs) : NaN;
         const mCap = Number(rawBc.monthlyCap ?? rawBc.budgetCredits);
         const rDay = Number(rawBc.refreshDay);
         buddyCredits = {
@@ -383,8 +391,18 @@ export class QuotaEstimator {
     return this.#customLimits;
   }
 
-  resetLimits() {
-    this.#customLimits = {};
+  resetLimits({ ringKey = 'all', includeSamples = false } = {}) {
+    if (ringKey === 'all') {
+      this.#customLimits = {};
+      if (includeSamples) {
+        this.#samples = {};
+      }
+    } else if (RING_DEFS.some((d) => d.key === ringKey)) {
+      delete this.#customLimits[ringKey];
+      if (includeSamples) {
+        delete this.#samples[ringKey];
+      }
+    }
     this.#persist();
     return this.#customLimits;
   }
@@ -396,6 +414,9 @@ export class QuotaEstimator {
     if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
       throw new Error('nativeRemainingPct must be between 0 and 100');
     }
+
+    // Recording a native % checkpoint supersedes any prior manual $ limit on this ring.
+    delete this.#customLimits[ringKey];
 
     let blockStartMs = null;
     if (def.window === '5h') {
@@ -423,8 +444,16 @@ export class QuotaEstimator {
     return this.#samples[ringKey];
   }
 
-  clearSamples({ ringKey = 'all' } = {}) {
-    if (ringKey === 'all') {
+  clearSamples({ ringKey = 'all', sampleId = null } = {}) {
+    if (sampleId && RING_DEFS.some((d) => d.key === ringKey)) {
+      const existing = Array.isArray(this.#samples[ringKey]) ? this.#samples[ringKey] : [];
+      const filtered = existing.filter((s) => s.id !== sampleId);
+      if (filtered.length > 0) {
+        this.#samples[ringKey] = filtered;
+      } else {
+        delete this.#samples[ringKey];
+      }
+    } else if (ringKey === 'all') {
       this.#samples = {};
     } else if (RING_DEFS.some((d) => d.key === ringKey)) {
       delete this.#samples[ringKey];
@@ -434,7 +463,13 @@ export class QuotaEstimator {
   }
 
   saveBuddyCredits(
-    { remainingCredits, monthlyCap = null, refreshDay = null, autoResetOnRefresh = true },
+    {
+      remainingCredits = null,
+      monthlyCap = null,
+      refreshDay = null,
+      autoResetOnRefresh = true,
+      clearAnchor = false,
+    },
     nowMs = Date.now()
   ) {
     const prev = this.#buddyCredits || {
@@ -457,7 +492,10 @@ export class QuotaEstimator {
 
     let nextBal = prev.anchoredBalance;
     let nextAt = prev.anchoredAtMs;
-    if (remainingCredits !== null && remainingCredits !== undefined && remainingCredits !== '') {
+    if (clearAnchor === true) {
+      nextBal = null;
+      nextAt = null;
+    } else if (remainingCredits !== null && remainingCredits !== undefined && remainingCredits !== '') {
       const bal = Number(remainingCredits);
       if (!Number.isFinite(bal) || bal < 0) {
         throw new Error('remainingCredits must be >= 0');
@@ -723,7 +761,9 @@ export class QuotaEstimator {
       let rawRemainingPct = 100;
       let method = isCustomLimit ? 'custom_limit' : seedSource;
 
-      if (fittedWeights !== null) {
+      if (isCustomLimit) {
+        rawRemainingPct = 100 - (usedUsd / limitUsd) * 100;
+      } else if (fittedWeights !== null) {
         method = 'ridge_regression';
         if (lastSampleInActiveWindow && lastSample) {
           const callsSince = activeCalls.filter((c) => c.timestampMs > lastSample.timestampMs);
@@ -759,7 +799,7 @@ export class QuotaEstimator {
       if (burnCalls.length > 0) {
         const elapsedHours = Math.max(5 / 60, (nowMs - burnLookbackStart) / 3600000);
         burnUsdPerHr = round2(burnUsd / elapsedHours);
-        if (fittedWeights !== null) {
+        if (!isCustomLimit && fittedWeights !== null) {
           burnPctPerHr = round1(predictPctFromCalls(burnCalls, fittedWeights) / elapsedHours);
         } else {
           burnPctPerHr = round1(((burnUsd / limitUsd) * 100) / elapsedHours);

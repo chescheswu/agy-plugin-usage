@@ -142,13 +142,50 @@ function verifyAlgorithms(tmpDir) {
   assert.equal(bReset.resetApplied, true);
   assert.equal(bReset.remainingCredits, 3950);
 
+  // Saving cycle settings without remainingCredits preserves existing anchor
+  const dec6 = dec5 + 86400_000;
+  est.saveBuddyCredits({ remainingCredits: 1234.5, monthlyCap: 4000, refreshDay: 4, autoResetOnRefresh: true }, dec6);
+  const updatedBc = est.saveBuddyCredits({ monthlyCap: 5000, refreshDay: 10, autoResetOnRefresh: false }, dec6 + 3600_000);
+  assert.equal(updatedBc.anchoredBalance, 1234.5);
+  assert.equal(updatedBc.anchoredAtMs, dec6);
+  assert.equal(updatedBc.monthlyCap, 5000);
+  assert.equal(updatedBc.refreshDay, 10);
+
+  // Clearing anchor sets null and survives reload without Number(null) === 0 bug
+  est.saveBuddyCredits({ clearAnchor: true });
+  const reloadedEst = new QuotaEstimator(tmpDir);
+  const reloadedBc = reloadedEst.computeBuddyStatus([], dec6 + 7200_000);
+  assert.equal(reloadedBc.anchored, false);
+  assert.equal(reloadedBc.remainingCredits, 5000);
+
+  // 0.1% precision checkpoint clears custom limit; custom limit overrides checkpoints
+  est.saveLimits({ gemini_5h: 25 });
+  const s1 = est.recordSample({ ringKey: 'gemini_5h', nativeRemainingPct: 82.5 }, capCalls, t0);
+  assert.equal(s1[s1.length - 1].nativeRemainingPct, 82.5);
+  const stAfterSample = est.getAllStatuses(capCalls, t0);
+  assert.equal(stAfterSample.gemini_5h.isCustomLimit, false);
+  assert.equal(stAfterSample.gemini_5h.method, 'anchored_single');
+
+  est.saveLimits({ gemini_5h: 19.5 });
+  const stCustomOverride = est.getAllStatuses(capCalls, t0);
+  assert.equal(stCustomOverride.gemini_5h.isCustomLimit, true);
+  assert.equal(stCustomOverride.gemini_5h.method, 'custom_limit');
+  assert.equal(stCustomOverride.gemini_5h.remainingPct, 89);
+
+  // Deleting single sample by id leaves others intact
+  const s2 = est.recordSample({ ringKey: 'gemini_5h', nativeRemainingPct: 70.2 }, capCalls, t0 + 60_000);
+  assert.equal(s2.length, 2);
+  const remainingSamples = est.clearSamples({ ringKey: 'gemini_5h', sampleId: s2[0].id });
+  assert.equal(remainingSamples.gemini_5h.length, 1);
+  assert.equal(remainingSamples.gemini_5h[0].nativeRemainingPct, 70.2);
+
   est.resetLimits();
   est.clearSamples({ ringKey: 'all' });
   console.log('[verify:algorithms] Dollar-based weekly cap, CodeBuddy 4000/4th refresh, and Ridge passed');
 }
 
 async function verifyMcpServer(tmpDir, sampleConvId) {
-  const proc = spawn(process.execPath, [join(PLUGIN_ROOT, 'dist', 'server.mjs'), `--data-dir=${tmpDir}`], {
+  const proc = spawn(process.execPath, [join(PLUGIN_ROOT, 'server/index.mjs'), `--data-dir=${tmpDir}`], {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 

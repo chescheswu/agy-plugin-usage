@@ -144,10 +144,16 @@ const TOOLS = [
   {
     name: 'reset_estimated_limits',
     title: 'Reset Estimated Usage Limits',
-    description: 'App-only tool to reset custom estimated limits back to smart auto-seeded defaults.',
+    description: 'App-only tool to clear custom quota limits (optionally for a single ring or including checkpoints).',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        ringKey: {
+          type: 'string',
+          enum: ['all', 'gemini_5h', 'gemini_weekly', 'claude_gpt_5h', 'claude_gpt_weekly'],
+        },
+        includeSamples: { type: 'boolean' },
+      },
       additionalProperties: false,
     },
     _meta: {
@@ -185,6 +191,7 @@ const TOOLS = [
           type: 'string',
           enum: ['all', 'gemini_5h', 'gemini_weekly', 'claude_gpt_5h', 'claude_gpt_weekly'],
         },
+        sampleId: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -203,6 +210,7 @@ const TOOLS = [
         monthlyCap: { type: ['number', 'null'], minimum: 1 },
         refreshDay: { type: ['number', 'null'], minimum: 1, maximum: 28 },
         autoResetOnRefresh: { type: 'boolean' },
+        clearAnchor: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -318,7 +326,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     if (name === 'reset_estimated_limits') {
-      quotaEstimator.resetLimits();
+      quotaEstimator.resetLimits({
+        ringKey: args.ringKey || 'all',
+        includeSamples: Boolean(args.includeSamples),
+      });
       const overview = store.getOverview({ range: '7d' }, quotaEstimator);
       return {
         content: [{ type: 'text', text: 'Reset estimated usage limits to smart defaults.' }],
@@ -340,7 +351,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     if (name === 'clear_quota_samples') {
-      quotaEstimator.clearSamples({ ringKey: args.ringKey || 'all' });
+      quotaEstimator.clearSamples({
+        ringKey: args.ringKey || 'all',
+        sampleId: args.sampleId || null,
+      });
       const overview = store.getOverview({ range: '7d' }, quotaEstimator);
       return {
         content: [{ type: 'text', text: 'Cleared recorded quota checkpoints.' }],
@@ -355,6 +369,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         monthlyCap: args.monthlyCap ?? null,
         refreshDay: args.refreshDay ?? null,
         autoResetOnRefresh: args.autoResetOnRefresh ?? true,
+        clearAnchor: Boolean(args.clearAnchor),
       });
       const overview = store.getOverview({ range: '7d' }, quotaEstimator);
       return {
